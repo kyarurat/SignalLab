@@ -1,0 +1,15 @@
+/.tools/
+/.build/
+/out/
+/.gradle/
+/.idea/
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.idsig
+*.apk
+*.iml
+local.properties
+.DS_Store
+Thumbs.db

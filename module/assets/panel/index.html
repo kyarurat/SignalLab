@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file:; img-src 'self' file:; connect-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#f4f7f7">
+  <title>信号台 · Signal Lab</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></symbol>
+    <symbol id="swap" viewBox="0 0 24 24"><path d="M3 7h17l-4-4M21 17H4l4 4"/></symbol>
+    <symbol id="open" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M9 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-3"/></symbol>
+    <symbol id="restore" viewBox="0 0 24 24"><path d="M3 10a9 9 0 1 1 1.8 7.5M3 4v6h6"/></symbol>
+    <symbol id="info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.6v.2"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M3 12h18m-6-6 6 6-6 6"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="mark" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="find" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></symbol>
+    <symbol id="gps" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.5"/><circle cx="12" cy="12" r="2.5"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/></symbol>
+    <symbol id="layers" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></symbol>
+    <symbol id="wifi" viewBox="0 0 24 24"><path d="M2 8a15 15 0 0 1 20 0M5 12a10.5 10.5 0 0 1 14 0M8.5 15.6a5.2 5.2 0 0 1 7 0"/><circle cx="12" cy="19" r="1"/></symbol>
+    <symbol id="ble" viewBox="0 0 24 24"><path d="M5.5 6.5 17.5 17 11 22V2l6.5 5-12 10.5"/></symbol>
+  </svg>
+
+  <main class="wrap">
+    <header>
+      <svg class="logo" viewBox="0 0 40 40" aria-hidden="true">
+        <rect rx="12" width="40" height="40" fill="#0b7064"/>
+        <path d="M8 20h4l3-9 5 18 4-14 3 5h4" stroke="#a3f6dd" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
+        <circle cx="31" cy="20" r="2.7" fill="white"/>
+      </svg>
+      <h1>信号台</h1>
+      <span class="brand">Signal Lab</span>
+      <span id="sync" role="status">连接中</span>
+    </header>
+    <div class="alert" id="warning" role="alert" hidden></div>
+    <section id="target" aria-label="目标应用">
+      <div class="target-top">
+        <span>目标应用</span><span class="connection" id="online">等待连接</span><time id="last"></time>
+      </div>
+      <div class="app-row">
+        <span class="app-icon"><svg class="icon"><use href="#grid"/></svg></span>
+        <div class="identity"><h2 id="label">正在加载…</h2><p id="pkg"></p></div>
+        <button id="choose" class="soft" disabled><svg class="icon"><use href="#swap"/></svg>切换</button>
+      </div>
+      <div class="target-actions">
+        <button id="launch" disabled>打开应用<svg class="icon"><use href="#open"/></svg></button>
+        <button id="manager" disabled>打开 LSPosed<svg class="icon"><use href="#open"/></svg></button>
+      </div>
+    </section>
+    <div class="scope">
+      <svg class="icon"><use href="#info"/></svg>
+      <p id="scope-text">请在 LSPosed 的模块作用域中勾选目标应用，再彻底关闭并重新打开该应用。</p>
+    </div>
+    <button id="env-open" aria-haspopup="dialog" aria-controls="environments" hidden>
+      <svg class="icon"><use href="#layers"/></svg>
+      <span class="env-identity">固定当前环境<small id="env-summary"></small></span>
+      <span id="env-count"></span>
+      <svg class="icon"><use href="#arrow"/></svg>
+    </button>
+
+    <div class="section-title">
+      <h2>信号通道</h2>
+      <button id="reset" class="text" disabled><svg class="icon"><use href="#restore"/></svg>全部恢复</button>
+    </div>
+    <div id="channels"></div>
+    <p class="note">仅处理目标应用已有权限可读取的数据。更改在下次读取时生效，不会改变系统定位或实际的无线连接。</p>
+  </main>
+
+  <template id="channel">
+    <section class="channel">
+      <div class="channel-head">
+        <span class="ch-icon"><svg class="icon"><use/></svg></span>
+        <div class="ch-title"><h3></h3><p class="age"></p></div>
+        <span class="mode"></span>
+        <button type="button" class="toggle" role="switch" aria-checked="false" disabled></button>
+      </div>
+      <div class="comparison">
+        <div><div class="caption">原始值</div><p class="raw"></p></div>
+        <svg class="icon"><use href="#arrow"/></svg>
+        <div><div class="caption">应用收到</div><p class="out"></p></div>
+      </div>
+      <button class="expand" aria-expanded="false"><span></span><svg class="icon"><use href="#down"/></svg></button>
+      <div class="editor" hidden>
+        <p class="description"></p>
+        <div class="fields"></div>
+      </div>
+    </section>
+  </template>
+
+  <div id="dock" hidden>
+    <div class="wrap">
+      <div class="draft">有未应用的更改</div>
+      <button id="cancel" class="text">撤销</button>
+      <button id="apply" class="primary">应用更改</button>
+    </div>
+  </div>
+  <div id="toast" role="status" hidden></div>
+  <dialog id="environments" aria-labelledby="env-title">
+    <div class="dialog-head">
+      <h2 id="env-title">固定当前环境</h2>
+      <button class="text" id="env-close" aria-label="关闭环境管理"><svg class="icon"><use href="#close"/></svg></button>
+    </div>
+    <div id="env-scroll">
+      <div id="env-target"></div>
+      <div id="env-block" class="alert" role="alert" hidden></div>
+      <div class="capture-box">
+        <button class="primary" id="capture"><svg class="icon"><use href="#gps"/></svg><span id="capture-text">采集当前环境</span></button>
+        <p class="env-tip" id="capture-hint">手机会打开采集页，授权后约需 12 秒。请保持采集页在前台。WLAN 使用系统扫描缓存。</p>
+        <div id="env-draft" hidden>
+          <strong id="env-time"></strong>
+          <p id="env-details"></p>
+          <label class="field">环境名称
+            <input id="env-name" type="text" maxlength="24" autocomplete="off" placeholder="例如 客厅、办公室">
+          </label>
+          <div id="store-row">
+            <select aria-label="保存到哪个槽位" id="env-slot"></select>
+            <button class="primary" id="store">保存</button>
+          </div>
+          <p class="env-tip">采集结果仅暂存 5 分钟。保存后，点「应用」切换环境。</p>
+        </div>
+      </div>
+      <div class="env-head">
+        <h3 id="saved-title">已保存的环境</h3>
+        <button id="env-reset" class="text"><svg class="icon"><use href="#restore"/></svg>全部恢复</button>
+      </div>
+      <div id="env-slots"></div>
+      <p class="env-tip">有坐标时会开启卫星定位和「无定位时使用模拟位置」。缺少数据的通道会关闭，未获得定位也能保存无线环境。蓝牙只替换已有广播。</p>
+      <p class="env-tip">修改定位参数可保留固定的无线列表。修改 WLAN 或蓝牙参数后，对应通道会退出固定列表。</p>
+    </div>
+    <div id="env-message" role="status" hidden></div>
+  </dialog>
+  <dialog id="picker" aria-labelledby="picker-title">
+    <div class="dialog-head">
+      <h2 id="picker-title">选择目标应用</h2>
+      <button class="text" id="close-picker" aria-label="关闭"><svg class="icon"><use href="#close"/></svg></button>
+    </div>
+    <label class="search"><svg class="icon"><use href="#find"/></svg><input type="search" id="search" placeholder="搜索应用名称或包名" aria-label="搜索应用名称或包名" autocomplete="off" spellcheck="false"></label>
+    <p class="reminder">切换后，原应用将恢复真实数据。新应用仍需加入 LSPosed 作用域。</p>
+    <div id="apps"></div>
+  </dialog>
+  <dialog id="scope-help" aria-labelledby="scope-title">
+    <h2 id="scope-title">设置作用域</h2>
+    <p>在 LSPosed 管理器里打开「模块 → 信号台」，勾选目标应用。如果用的是寄生版，可以从 LSPosed 通知打开管理器。</p>
+    <p>彻底关闭并重开目标应用，再回到这里查看读数。</p>
+    <p id="manager-info" hidden>电脑端的快捷按钮会通过 ADB 和 su 执行 zygisk_lsposed 的 action.sh。也可以直接在手机上打开管理器。</p>
+    <p>信号台每次只处理一个应用。切换时，上一个应用会恢复原值。</p>
+    <div class="confirm-actions"><button class="text" id="open-manager">打开独立管理器</button><button class="primary" id="close-help">明白了</button></div>
+  </dialog>
+  <dialog id="confirm" aria-labelledby="confirm-title">
+    <h2 id="confirm-title">确认切换应用</h2>
+    <p id="reason"></p>
+    <div class="confirm-actions"><button class="text" id="no">取消</button><button class="primary" id="yes">切换</button></div>
+  </dialog>
+</body>
+</html>
