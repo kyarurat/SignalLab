@@ -27,6 +27,10 @@ final class Environments {
         expire();
         return ticket!=null && ticket.equals(value);
     }
+    static synchronized boolean hasTicket(){
+        expire();
+        return ticket!=null;
+    }
     static synchronized void finish(String value,JSONObject data){
         if(!valid(value))return;
         ticket=null;
@@ -107,7 +111,7 @@ final class Environments {
         if(old.getJSONObject("gps").getBoolean("on") &&
             old.getJSONObject("gps").toString().equals(edited.getJSONObject("gps").toString()))edited.put("slot",active);
     }
-    static String wireConfig(SharedPreferences prefs,JSONObject saved)throws JSONException{
+    static String wireConfig(SharedPreferences prefs,JSONObject saved,boolean mockMarker)throws JSONException{
         // Edited but disabled channels stay in the controller. A scoped app may
         // inspect the whole IPC payload, including fields its hooks never use.
         JSONObject config=new JSONObject(PanelProvider.DEFAULTS);
@@ -117,6 +121,8 @@ final class Environments {
             config.put(channel,values);
             if(saved.optBoolean(channel+"List"))config.put(channel+"List",true);
         }
+        // Marker policy is global, never part of a channel or a captured/manual record.
+        config.put("mockMarker",mockMarker);
         if(!config.optBoolean("wifiList")&&!config.optBoolean("bleList"))return config.toString();
         int slot=saved.optInt("slot");
         if(slot==0)return config.toString();

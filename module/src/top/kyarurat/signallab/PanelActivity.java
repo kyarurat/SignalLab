@@ -102,7 +102,7 @@ public final class PanelActivity extends Activity {
                 }
                 switch (op) {
                     case "state": case "apps": case "select": case "apply": case "reset": case "launch":
-                    case "capture": case "activate": case "store": case "delete":
+                    case "mark": case "capture": case "captureCancel": case "activate": case "store": case "delete":
                         break;
                     default:
                         return PanelProvider.error("不支持此操作").toString();

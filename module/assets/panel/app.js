@@ -110,7 +110,7 @@
         const status = make('span','fallback-status');
         status.id = button.id + '-status';
         const help = make('p','fallback-help',
-          '系统暂时无法定位时，向目标应用的定位监听、单次请求和最后位置查询返回下方坐标。模拟位置带有 Android 模拟标记，应用可以识别。');
+          '系统暂时无法定位时，向目标应用的定位监听、单次请求和最后位置查询返回下方坐标。补发位置是否带模拟标记由页面顶部的全局开关决定。');
         help.id = button.id + '-help';
         button.setAttribute('aria-describedby',status.id + ' ' + help.id);
         button.append(make('span','',caption),status,make('span','toggle'));
@@ -204,7 +204,12 @@
     if (edited.length) editingBase = base;
     else if (editingBase) resetFields();
     const conflict = editingBase && (state.pkg !== base.pkg || state.revision !== base.revision);
-    const disabled = !connected || busy || !state.pkg;
+    const capturePending = !!state.capturePause?.active;
+    const disabled = !connected || busy || !state.pkg || capturePending;
+    const markerOn = state.mockMarker !== false;
+    show($('mock-marker-status'), markerOn ? '开启' : '关闭');
+    $('mock-marker').setAttribute('aria-checked',String(markerOn));
+    $('mock-marker').disabled = disabled || !!editingBase;
     for (const ch of channels) {
       const pending = edited.includes(ch);
       const mode = ch.get('.mode');
@@ -217,11 +222,11 @@
         const status = enabled ? (!ch.on ? '需开启定位通道' : modified || !base.config.gps.on ? '待开启' : '已开启')
           : modified ? '待关闭' : '关闭';
         show($('gps-fallback-status'),status);
-        if (!pending && ch.on && enabled) show(mode,'开启 · 含模拟');
+        if (!pending && ch.on && enabled) show(mode,markerOn ? '开启 · 含模拟' : '开启 · 模拟（无标记）');
       }
       ch.toggle.setAttribute('aria-checked', String(ch.on));
-      ch.toggle.disabled = busy || !state.pkg;
-      for (const input of Object.values(ch.controls)) input.disabled = busy || !state.pkg;
+      ch.toggle.disabled = disabled;
+      for (const input of Object.values(ch.controls)) input.disabled = disabled;
       if (ch.id === 'gps' && state.supportsFallback === false) {
         ch.controls.fallback.disabled = true;
         show($('gps-fallback-status'),'需要 Android 12');
@@ -233,7 +238,7 @@
       edited.every(ch => !ch.on) && !edited.some(ch => base.config[ch.id].on) ? '仅保存，不开启' : '待应用 ' + edited.length + ' 项');
     $('cancel').disabled = busy;
     $('apply').disabled = disabled || !!conflict;
-    $('choose').disabled = $('manager').disabled = !connected || busy;
+    $('choose').disabled = $('manager').disabled = !connected || busy || capturePending;
     $('launch').disabled = disabled;
     $('reset').disabled = disabled || (!editingBase && !state.env?.active && !state.config.gps.fallback && !channels.some(ch => state.config[ch.id].on));
     updateEnvironment();
@@ -296,27 +301,32 @@
     }
   }
   async function command(payload) {
-    if (busy || !connected) return;
+    if (busy || !connected) return false;
     generation++;
     busy = true;
     updateDraft();
     try {
       const result = await request(payload);
-      if (payload.op === 'launch' || payload.op === 'manager') return;
+      if (payload.op === 'launch' || payload.op === 'manager') return true;
       if (['capture','store','activate','delete'].includes(payload.op) && !result.env) {
         throw new Error('请更新手机端信号台后再操作环境');
       }
       render(result,true);
+      if (payload.op === 'mark') notify(state.mockMarker !== false ?
+        '模拟位置标记已开启，后续模拟数据会带标记' : '模拟位置标记已关闭，后续模拟数据不再带标记');
       if (payload.op === 'store') envMessage('已保存至槽位 ' + payload.slot + '，点「应用」切换到此环境');
       if (payload.op === 'delete') envMessage('已删除槽位 ' + payload.slot + ' 的环境');
+      if (payload.op === 'captureCancel') envMessage('已取消采集并恢复位置模拟');
       if (payload.op === 'activate' || payload.op === 'reset') envPanel.close();
       if (payload.op === 'activate') notify('已切换至槽位 ' + payload.slot + '，下次读取生效');
       if (payload.op === 'reset') notify('已恢复全部通道，下次读取将返回原值');
       if (payload.op === 'apply') notify(state.online ? '已保存，下次读取生效' : '已保存，等待目标应用连接');
       if (payload.op === 'select') notify('已切换应用，请确认 LSPosed 作用域');
+      return true;
     } catch (err) {
       if (envPanel.open) envMessage(err.message,true);
       else notify(err.message + (payload.op === 'manager' ? '。也可从系统通知打开 LSPosed。' : ''));
+      return false;
     } finally {
       busy = false;
       updateDraft();
@@ -343,6 +353,10 @@
   };
   $('reset').onclick = () => command({op:'reset',pkg:state.pkg,revision:state.revision});
   $('launch').onclick = () => command({op:'launch',pkg:state.pkg});
+  $('mock-marker').onclick = () => {
+    if (!state || busy || !connected || editingBase) return;
+    command({op:'mark',pkg:state.pkg,revision:state.revision,mockMarker:state.mockMarker === false});
+  };
   $('manager').textContent = '作用域设置';
   $('manager').onclick = () => $('scope-help').showModal();
   $('close-help').onclick = () => $('scope-help').close();
@@ -353,7 +367,7 @@
   }
 
   // Keep the user's name and slot selection intact while polling, even during IME input.
-  let slotSignature, draftStamp, captureBusy = false;
+  let slotSignature, draftStamp, captureBusy = false, captureClaimedRevision = -1;
   const slotBox = $('env-slot');
   const slotName = n => String(n).padStart(2,'0');
   const envTime = at => {
@@ -375,7 +389,7 @@
     bar.hidden = false;
   }
   function envRequest(op, fields = {}, prompt) {
-    if (busy || !connected || editingBase || !state?.env || state.env.capturing) return;
+    if (busy || !connected || editingBase || !state?.env || state.env.capturing || state.capturePause?.active) return;
     const payload = {op,pkg:state.pkg,revision:state.revision,...fields};
     if (!prompt) {
       $('env-message').hidden = true;
@@ -446,9 +460,12 @@
     }
     const slot = env.slots.find(s => s.slot === env.active);
     const active = env.active ? slotName(env.active) + ' · ' + (env.activeName || slot?.name || '使用中') : '';
+    const pendingPause = state.capturePause?.active ? state.capturePause : null;
+    const preparing = !!pendingPause && !env.capturing;
+    const captureActive = env.capturing || preparing;
     $('env-open').disabled = busy;
     show($('env-count'),env.slots.length + ' / 10');
-    show($('env-summary'),env.capturing ? '手机正在采集…' : env.draft ? '采集完成，点此保存' :
+    show($('env-summary'),env.capturing ? '手机正在采集…' : preparing ? '正在暂停位置模拟…' : env.draft ? '采集完成，点此保存' :
       active ? '使用中 · ' + active : '采集、保存与切换环境');
     for (const ch of channels) {
       let description = ch.description;
@@ -469,10 +486,14 @@
       !state.pkg ? '请先选择目标应用。' : '';
     $('env-block').hidden = !message;
     show($('env-block'),message);
+    if (!message && preparing) envMessage(pendingPause.message || '正在暂停位置模拟，等待环境恢复…');
+    else if (!message && env.capturing) $('env-message').hidden = true;
     show($('env-target'),'目标应用 · ' + (state.label || state.pkg) + (active ? '　使用中 · ' + active : ''));
-    const locked = !!message || busy || env.capturing;
+    const locked = !!message || busy || env.capturing || !!pendingPause;
     $('capture').disabled = locked;
-    show($('capture-text'),env.capturing ? '正在采集，请查看手机…' : env.draft ? '重新采集' : '采集当前环境');
+    $('env-cancel-capture').hidden = !preparing;
+    $('env-cancel-capture').disabled = busy || !connected || !!editingBase;
+    show($('capture-text'),env.capturing ? '正在采集，请查看手机…' : preparing ? '正在等待环境恢复…' : env.draft ? '重新采集' : '采集当前环境');
     show($('saved-title'),'已保存的环境 (' + env.slots.length + '/10)');
     const signature = JSON.stringify([env.slots,env.active]);
     if (slotSignature !== signature) {
@@ -482,8 +503,8 @@
     for (const button of $('env-slots').querySelectorAll('button')) button.disabled = locked;
     $('env-reset').disabled = locked || $('reset').disabled;
     const draft = env.draft;
-    $('env-draft').hidden = !draft || env.capturing;
-    if (draft && !env.capturing) {
+    $('env-draft').hidden = !draft || captureActive;
+    if (draft && !captureActive) {
       if (draft.capturedAt !== draftStamp) {
         const free = Array.from(slotBox.options).find(opt => !env.slots.some(s => s.slot === Number(opt.value)));
         slotBox.value = free?.value || '1';
@@ -498,12 +519,18 @@
       $('store').disabled = locked || !(draft.gps || draft.connection || draft.wifi || draft.ble);
       if (draft && $('store').disabled && !locked) show($('env-details'),'未获取到信号，请在手机上检查权限和定位开关后重试。');
       showStoreAction();
-    } else if (!env.capturing) {
+    } else if (!captureActive) {
       if (draftStamp && !busy) envMessage('临时结果已失效或在另一端保存，请重新采集。',true);
       else if (captureBusy) envMessage('未收到采集结果，请在手机上检查权限后重试。',true);
       draftStamp = null;
     }
     captureBusy = !!env.capturing;
+    if (preparing && pendingPause.ready && connected && !busy && !editingBase
+        && captureClaimedRevision !== state.revision) {
+      captureClaimedRevision = state.revision;
+      command({op:'capture',pkg:state.pkg,revision:state.revision,pause:true})
+        .then(ok => { if (!ok) captureClaimedRevision = -1; });
+    }
   }
   function showStoreAction() {
     const existing = state.env.slots.some(s => s.slot === Number(slotBox.value));
@@ -516,10 +543,21 @@
     updateEnvironment();
   };
   $('env-close').onclick = () => envPanel.close();
-  $('capture').onclick = () => envRequest('capture',{},state.env.draft ? {
-    title:'重新采集当前环境？',action:'重新采集',
-    reason:'上次未保存的采集结果会被替换。已保存的环境不受影响。'
-  } : null);
+  $('capture').onclick = () => {
+    const draftNote = state.env.draft ? '上次未保存的采集结果会被替换。已保存的环境不受影响。' : '';
+    if (state.config.gps.on) {
+      envRequest('capture',{pause:true},{
+        title:'暂停位置模拟并采集？', action:'暂停并采集',
+        reason:'当前已开启卫星定位修改。采集前会临时停用并等待几秒，确认目标应用恢复原环境后再开始采集；采集结束后会自动恢复当前定位设置。'+draftNote
+      });
+    } else envRequest('capture',{},draftNote ? {
+      title:'重新采集当前环境？',action:'重新采集',reason:draftNote
+    } : null);
+  };
+  $('env-cancel-capture').onclick = () => {
+    if (!state.capturePause?.active || busy || !connected) return;
+    command({op:'captureCancel',pkg:state.pkg,revision:state.revision});
+  };
   $('env-reset').onclick = () => envRequest('reset');
   slotBox.onchange = showStoreAction;
   $('store').onclick = () => {

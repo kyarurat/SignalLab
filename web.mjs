@@ -18,7 +18,7 @@ const FILES = new Map([
   ['/style.css', ['style.css', 'text/css']],
 ]);
 const OPS = new Set(['state', 'apps', 'select', 'apply', 'reset', 'launch', 'manager',
-  'capture', 'store', 'activate', 'delete']);
+  'mark', 'capture', 'captureCancel', 'store', 'activate', 'delete']);
 const PACKAGE = /^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$/;
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 const run = promisify(execFile);
@@ -92,10 +92,16 @@ async function dispatch(request, serial) {
     throw new PanelError(502, '手机返回的数据格式无效，请检查模块版本。');
   }
   if (request.op === 'capture' && !result.error) {
-    if (!/^[a-f0-9-]{36}$/.test(result.ticket)) throw new PanelError(409, '请先升级手机端信号台。');
-    const started=await adb([...prefix,'am','start','-n','top.kyarurat.signallab/.CaptureActivity','--es','ticket',result.ticket]);
-    delete result.ticket;
-    if (/^Error\b|Exception occurred/im.test(started)) throw new PanelError(502,'无法打开采集页面，请检查手机。');
+    // A capture that first has to pause location simulation returns a progress
+    // object without a ticket. Only claim/start once the phone has issued one.
+    if (result.ticket !== undefined) {
+      if (!/^[a-f0-9-]{36}$/.test(result.ticket)) throw new PanelError(409, '请先升级手机端信号台。');
+      const started=await adb([...prefix,'am','start','-n','top.kyarurat.signallab/.CaptureActivity','--es','ticket',result.ticket]);
+      delete result.ticket;
+      if (/^Error\b|Exception occurred/im.test(started)) throw new PanelError(502,'无法打开采集页面，请检查手机。');
+    } else if (!result.capturePause?.active) {
+      throw new PanelError(409, '请先升级手机端信号台。');
+    }
   }
   if (request.op === 'launch' && !result.error) {
     const pkg = result.pkg;

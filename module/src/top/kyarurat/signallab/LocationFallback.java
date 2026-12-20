@@ -1,6 +1,8 @@
 package top.kyarurat.signallab;
 
 import android.Manifest;
+import android.app.ActivityManager;
+import android.app.AppOpsManager;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.location.*;
@@ -14,13 +16,18 @@ import java.util.function.Consumer;
 
 /**
  * In-process fallback for the API 31+ LocationManager listener path. Android still
- * creates and validates every real request. Never registers a system test provider.
+ * creates every real request; permission, AppOps, process state and background
+ * location access are checked again before a synthetic fix is delivered. Never
+ * registers a system test provider.
  */
 @SuppressWarnings("deprecation")
 final class LocationFallback {
     static final String TAG="top.kyarurat.signallab.synthetic";
     private static final long WAIT_MS=1500;
+    private static final int OWN_LIMIT=256;
     private static final List<WeakReference<Stream>> streams=new ArrayList<>();
+    private static final List<WeakReference<Location>> own=new ArrayList<>();
+    private static final WeakHashMap<CancellationSignal,List<CancellationSignal>> cancelLinks=new WeakHashMap<>();
     private static volatile Handler worker;
     private static volatile Context application;
 
@@ -29,11 +36,36 @@ final class LocationFallback {
         worker=handler;
     }
     static boolean simulated(Location l){
+        if(l==null)return false;
+        // Hidden pairs are still known by identity inside this process, without
+        // putting anything in the Location that the target application can inspect.
+        synchronized(own){
+            for(Iterator<WeakReference<Location>> it=own.iterator();it.hasNext();){
+                Location value=it.next().get();
+                if(value==null)it.remove(); else if(value==l)return true;
+            }
+        }
         try { return l.isMock() && l.getExtras()!=null && l.getExtras().getBoolean(TAG,false); }
         catch(RuntimeException invalid){return false;}
     }
+    private static void remember(Location l){
+        synchronized(own){
+            own.removeIf(ref->ref.get()==null);
+            if(own.size()>=OWN_LIMIT)own.removeFirst();
+            own.addLast(new WeakReference<>(l));
+        }
+    }
     private static boolean supported(String provider){
         return "gps".equals(provider)||"network".equals(provider)||"fused".equals(provider);
+    }
+    private static boolean foregroundLike(){
+        try {
+            ActivityManager.RunningAppProcessInfo state=new ActivityManager.RunningAppProcessInfo();
+            ActivityManager.getMyMemoryState(state);
+            int importance=state.importance;
+            return importance<=ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE
+                    || importance==ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE;
+        } catch(RuntimeException|LinkageError unknown){return false;}
     }
     private static boolean permitted(LocationManager manager,String provider){
         Context app=application;
@@ -41,8 +73,16 @@ final class LocationFallback {
         try {
             boolean fine=app.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)==PackageManager.PERMISSION_GRANTED;
             boolean coarse=app.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION)==PackageManager.PERMISSION_GRANTED;
-            if(!fine && (!coarse || "gps".equals(provider)))return false;
-            return manager.isLocationEnabled() && manager.isProviderEnabled(provider);
+            if(!manager.isLocationEnabled() || !manager.isProviderEnabled(provider))return false;
+            AppOpsManager ops=app.getSystemService(AppOpsManager.class);
+            if(ops==null)return false;
+            int uid=android.os.Process.myUid();
+            String pkg=app.getPackageName();
+            int fineMode=ops.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_FINE_LOCATION,uid,pkg);
+            int coarseMode=ops.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_COARSE_LOCATION,uid,pkg);
+            boolean background=app.checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION)==PackageManager.PERMISSION_GRANTED;
+            return LocationAccess.allowed(provider,fine,coarse,fineMode,coarseMode,foregroundLike(),
+                    background,app.getApplicationInfo().targetSdkVersion);
         } catch(RuntimeException denied){return false;}
     }
     private static Location fix(Hooks.Frame frame,String provider,String route){
@@ -52,12 +92,44 @@ final class LocationFallback {
         loc.setAccuracy((Float)frame.overrides[2]);
         loc.setTime(System.currentTimeMillis());
         loc.setElapsedRealtimeNanos(SystemClock.elapsedRealtimeNanos());
-        loc.setMock(true);
-        Bundle flags=new Bundle();
-        flags.putBoolean(TAG,true);
-        loc.setExtras(flags);
+        loc.setMock(frame.mockMarker);
+        if(frame.mockMarker){
+            Bundle flags=new Bundle();
+            flags.putBoolean(TAG,true);
+            loc.setExtras(flags);
+        } else loc.setExtras(null);
+        remember(loc);
         frame.synthetic(provider,route);
         return loc;
+    }
+
+    /** Forward cancellation by hooking cancel(), without replacing the caller's listener. */
+    private static void cancelFor(CancellationSignal caller){
+        List<CancellationSignal> copy;
+        synchronized(cancelLinks){
+            List<CancellationSignal> linked=cancelLinks.remove(caller);
+            if(linked==null || linked.isEmpty())return;
+            copy=new ArrayList<>(linked);
+        }
+        for(CancellationSignal request:copy) try{request.cancel();}catch(RuntimeException ignored){ }
+    }
+    private static void watch(CancellationSignal caller,CancellationSignal system){
+        if(caller==null)return;
+        synchronized(cancelLinks){
+            List<CancellationSignal> linked=cancelLinks.get(caller);
+            if(linked==null){linked=new ArrayList<>();cancelLinks.put(caller,linked);}
+            linked.add(system);
+        }
+        if(caller.isCanceled())cancelFor(caller);
+    }
+    private static void unwatch(CancellationSignal caller,CancellationSignal system){
+        if(caller==null)return;
+        synchronized(cancelLinks){
+            List<CancellationSignal> linked=cancelLinks.get(caller);
+            if(linked==null)return;
+            linked.remove(system);
+            if(linked.isEmpty())cancelLinks.remove(caller);
+        }
     }
 
     /** Also runs while the first configuration is loading. The original registrations
@@ -193,26 +265,35 @@ final class LocationFallback {
         OneFix(LocationManager lm,String p,CancellationSignal signal,Executor ex,Consumer<Location> consumer){
             receiver=new AtomicReference<>(consumer);
             cancellation=signal;executor=ex;manager=lm;provider=p;
-            if(signal!=null)signal.setOnCancelListener(systemRequest::cancel);
+            if(signal!=null)watch(signal,systemRequest);
         }
         boolean cancelled(){return cancellation!=null && cancellation.isCanceled();}
+        void discard(){
+            receiver.set(null);
+            unwatch(cancellation,systemRequest);
+            try{systemRequest.cancel();}catch(RuntimeException ignored){ }
+        }
         @Override public void accept(Location actual){
-            // Called on the app's executor. Keep Android's own cancellation listener.
+            // Called through the app's executor by the OS.
             Consumer<Location> target=receiver.getAndSet(null);
+            unwatch(cancellation,systemRequest);
             if(target==null || cancelled())return;
             Hooks.Frame f=Hooks.fallback();
             if(actual==null && f!=null && permitted(manager,provider))actual=fix(f,provider,"单次");
             target.accept(actual);
         }
         @Override public void run(){
-            if(cancelled()||receiver.get()==null||Hooks.fallback()==null)return;
+            if(cancelled()){discard();return;}
+            if(receiver.get()==null||Hooks.fallback()==null)return;
             try {
                 executor.execute(()->{
+                    if(cancelled()){discard();return;}
                     Hooks.Frame f=Hooks.fallback();
-                    if(f==null || cancelled() || !permitted(manager,provider))return;
+                    if(f==null || receiver.get()==null || !permitted(manager,provider))return;
                     Consumer<Location> dest=receiver.getAndSet(null);
                     if(dest==null)return;
                     // Stop waiting for the OS fix, without cancelling the caller's token.
+                    unwatch(cancellation,systemRequest);
                     try{systemRequest.cancel();}catch(RuntimeException ignored){}
                     if(!cancelled())dest.accept(fix(f,provider,"单次"));
                 });
@@ -286,9 +367,18 @@ final class LocationFallback {
                     p.args[4]=one;
                 }
                 @Override protected void afterHookedMethod(MethodHookParam p){
-                    if(!p.hasThrowable() && worker!=null && p.args[4] instanceof OneFix)
-                        worker.postDelayed((OneFix)p.args[4],WAIT_MS);
+                    if(!(p.args[4] instanceof OneFix))return;
+                    OneFix one=(OneFix)p.args[4];
+                    if(p.hasThrowable())one.discard();
+                    else if(worker!=null)worker.postDelayed(one,WAIT_MS);
                 }
             });
+        try {
+            XposedHelpers.findAndHookMethod(CancellationSignal.class,"cancel",new XC_MethodHook(){
+                @Override protected void afterHookedMethod(MethodHookParam p){
+                    cancelFor((CancellationSignal)p.thisObject);
+                }
+            });
+        } catch(Throwable unavailable){XposedBridge.log("SignalLab: cancellation forwarding unavailable");}
     }
 }

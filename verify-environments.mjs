@@ -1,6 +1,7 @@
 // Fresh, foreground, real captures. No raw signal data written to the console or PC files.
 import {shell,activity,panel,request,assert,wait,launch,finish,idle,until} from './test-device.mjs';
 const base=await idle();
+const originalMarker=base.mockMarker!==false;
 const all=process.argv.includes('--all');
 const slots=all?Array.from({length:10},(_,i)=>i+1):[1,10];
 const owned=new Map();
@@ -9,12 +10,17 @@ let s=base;
 async function change(op,fields) {
   s=await request(op,{revision:s.revision,...fields});
 }
+async function mark(enabled) {
+  await change('mark',{mockMarker:enabled});
+  assert(s.mockMarker===enabled && !Object.hasOwn(s.config.gps,'mockMarker'),'全局标记未持久化或写入了通道数据');
+}
 async function activate(slot) {
   await change('activate',{slot});
   assert(s.env.active===slot && s.env.activeName===owned.get(slot),'环境切换失败');
   const stored=s.env.slots.find(v=>v.slot===slot);
   assert(s.config.gps.on===stored.gps && s.config.gps.fallback===stored.gps);
   assert(s.config.wifi.on===!!(stored.connection||stored.wifi) && s.config.ble.on===!!stored.ble);
+  assert(s.mockMarker===false && !Object.hasOwn(s.config.gps,'mockMarker'),'环境回放不应恢复模拟位置标记');
   return stored;
 }
 async function remove(slot){
@@ -25,6 +31,8 @@ async function remove(slot){
 try {
   finish();
   await assert.rejects(request('activate',{revision:s.revision,slot:11}),/检查输入|槽位/);
+  await mark(false);
+  console.log('PASS  关闭全局模拟位置标记后再开始采集');
   for(const slot of slots) {
     await change('capture');
     assert(s.env.capturing && !s.ticket);
@@ -81,6 +89,7 @@ try {
   try {
     for(const slot of [...owned.keys()])await remove(slot);
     if(s.revision!==base.revision)await change('apply',{config:base.config});
+    if(s.mockMarker!==originalMarker)await mark(originalMarker);
     assert(s.env.slots.length===base.env.slots.length && !s.env.active);
     console.log('PASS  清理测试槽位并恢复原配置');
   } finally {finish();}

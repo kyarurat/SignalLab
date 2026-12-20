@@ -172,6 +172,14 @@ final class EnvironmentReplay {
         bind(scan, device, record, address.toUpperCase(Locale.ROOT));
     }
 
+    /** Bind a cached BluetoothDevice without requiring its ScanResult to still exist. */
+    void rememberDevice(BluetoothDevice device) {
+        if (device == null || ble.isEmpty() || lookup(device) != null) return;
+        String address = (String) original(ADDRESS, device);
+        if (address != null && MAC.matcher(address).matches())
+            bind(null, device, null, address.toUpperCase(Locale.ROOT));
+    }
+
     Object bleValue(int field, Object obj, Object original) {
         if (obj == null || ble.isEmpty()) return original;
         if (field == 10 && obj instanceof ScanResult) remember((ScanResult) obj, null);

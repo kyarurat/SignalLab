@@ -63,6 +63,10 @@ header { height:72px; gap:9px }
 .scope,.note,.description,.reminder { font-size:13px; line-height:1.6; color:var(--muted) }
 .scope { display:flex; gap:7px; padding:12px 2px 0 }
 .scope .icon { margin-top:2px; width:16px; height:16px }
+.marker-setting { margin-top:13px; border:1px solid var(--line); border-radius:16px; background:#fff; padding:8px 9px 0; box-shadow:0 2px 5px #0f352d04 }
+.marker-setting .fallback-toggle { border-radius:11px; padding:7px 9px; font-weight:600 }
+.marker-setting .fallback-help { padding:0 9px 11px }
+.global-badge { border-radius:6px; background:var(--surface); color:var(--muted); padding:2px 6px; font-size:11px; font-weight:500 }
 .section-title { margin:8px 2px 5px; justify-content:space-between }
 #reset { padding-right:1px; font-size:13px }
 #channels { display:grid; grid-template-columns:minmax(0,1fr); gap:13px; align-items:start }

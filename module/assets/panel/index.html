@@ -64,6 +64,13 @@
       <span id="env-count"></span>
       <svg class="icon"><use href="#arrow"/></svg>
     </button>
+    <section class="marker-setting" aria-label="全局模拟位置标记">
+      <button id="mock-marker" class="fallback-toggle" type="button" role="switch" aria-checked="true" disabled>
+        <span>模拟位置标记</span><span class="global-badge">全局</span>
+        <span id="mock-marker-status" class="fallback-status">开启</span><span class="toggle"></span>
+      </button>
+      <p class="fallback-help">控制信号台生成的模拟数据。开启时，补发位置带 Android isMock 与信号台附加标记；关闭时两者都不设置，手动设置和环境回放也不会附带模拟标记。关闭不代表位置真实，也不能阻止应用通过其他方式识别模拟数据。</p>
+    </section>
 
     <div class="section-title">
       <h2>信号通道</h2>
@@ -112,7 +119,8 @@
       <div id="env-block" class="alert" role="alert" hidden></div>
       <div class="capture-box">
         <button class="primary" id="capture"><svg class="icon"><use href="#gps"/></svg><span id="capture-text">采集当前环境</span></button>
-        <p class="env-tip" id="capture-hint">手机会打开采集页，授权后约需 12 秒。请保持采集页在前台。WLAN 使用系统扫描缓存。</p>
+        <button class="text" id="env-cancel-capture" type="button" hidden>取消并恢复位置模拟</button>
+        <p class="env-tip" id="capture-hint">手机会打开采集页，授权后约需 12 秒。请保持采集页在前台。WLAN 使用系统扫描缓存。若开启了卫星定位修改，会先确认并等待环境恢复再采集。</p>
         <div id="env-draft" hidden>
           <strong id="env-time"></strong>
           <p id="env-details"></p>
@@ -131,7 +139,7 @@
         <button id="env-reset" class="text"><svg class="icon"><use href="#restore"/></svg>全部恢复</button>
       </div>
       <div id="env-slots"></div>
-      <p class="env-tip">有坐标时会开启卫星定位和「无定位时使用模拟位置」。缺少数据的通道会关闭，未获得定位也能保存无线环境。蓝牙只替换已有广播。</p>
+      <p class="env-tip">有坐标时会开启卫星定位和「无定位时使用模拟位置」。补发位置是否带标记由页面顶部的全局开关决定。缺少数据的通道会关闭，未获得定位也能保存无线环境。蓝牙只替换已有广播。</p>
       <p class="env-tip">修改定位参数可保留固定的无线列表。修改 WLAN 或蓝牙参数后，对应通道会退出固定列表。</p>
     </div>
     <div id="env-message" role="status" hidden></div>

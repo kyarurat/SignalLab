@@ -39,6 +39,7 @@ public final class Hooks implements IXposedHookLoadPackage {
         final int limit;
         final String wifiName;
         final boolean fallback;
+        final boolean mockMarker;
         final EnvironmentReplay replay;
         final boolean wifiList,bleList,hasConnection;
         final int frequency;
@@ -52,6 +53,7 @@ public final class Hooks implements IXposedHookLoadPackage {
             }
             limit=g.getBoolean("on")?g.optInt("satelliteLimit",0):0;
             fallback=g.getBoolean("on")&&g.optBoolean("fallback",false);
+            mockMarker=c.optBoolean("mockMarker",true);
             JSONObject env=c.optJSONObject("environment");
             replay=env==null?null:new EnvironmentReplay(env);
             wifiList=replay!=null && c.optBoolean("wifiList") && w.getBoolean("on");
@@ -171,7 +173,12 @@ public final class Hooks implements IXposedHookLoadPackage {
             @Override protected void afterHookedMethod(MethodHookParam p){
                 Frame f=active();
                 if(f==null||p.hasThrowable()||p.args.length!=0)return;
-                if(p.thisObject instanceof BluetoothDevice && !seen(p.thisObject,false))return;
+                if(p.thisObject instanceof BluetoothDevice){
+                    if(!seen(p.thisObject,false))return;
+                    // The app may have cached a device before this frame became active.
+                    // Bind it from its original address so getName/getAddress also map.
+                    if(f.bleList)f.replay.rememberDevice((BluetoothDevice)p.thisObject);
+                }
                 if(p.thisObject instanceof Location){
                     // A synthetic fix is a timestamped snapshot. Never rewrite its fields
                     // retroactively, or record it as a real reading when a client inspects it.
@@ -251,10 +258,12 @@ public final class Hooks implements IXposedHookLoadPackage {
         wifiScan();
         hook(ScanResult.class,"getDevice",new XC_MethodHook(){
             @Override protected void afterHookedMethod(MethodHookParam p){
-                Frame f=active();
-                if(f==null||p.hasThrowable()||p.getResult()==null)return;
+                if(p.hasThrowable()||p.getResult()==null)return;
+                // Remember every object returned by a scan, even while no frame is
+                // active, because apps often keep the device and read it later.
                 seen(p.getResult(),true);
-                if(f.bleList)f.replay.remember((ScanResult)p.thisObject,(BluetoothDevice)p.getResult());
+                Frame f=active();
+                if(f!=null&&f.bleList)f.replay.remember((ScanResult)p.thisObject,(BluetoothDevice)p.getResult());
             }
         });
         hook(ScanResult.class,"getScanRecord",new XC_MethodHook(){
