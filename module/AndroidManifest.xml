@@ -3,6 +3,10 @@
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE"/>
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-feature android:name="android.hardware.telephony" android:required="false"/>
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30"/>
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30"/>
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
@@ -14,11 +18,15 @@
     </queries>
     <application android:allowBackup="false" android:label="信号台" android:icon="@drawable/signal" android:theme="@android:style/Theme.Material.Light.NoActionBar" android:usesCleartextTraffic="false">
         <meta-data android:name="xposedmodule" android:value="true"/>
-        <meta-data android:name="xposeddescription" android:value="针对所选应用查看与测试定位、WLAN 和低功耗蓝牙读数"/>
+        <meta-data android:name="xposeddescription" android:value="测试定位、WLAN 和蓝牙读数，在信号探针中对照基站与网络快照"/>
         <meta-data android:name="xposedminversion" android:value="82"/>
         <meta-data android:name="xposedscope" android:resource="@array/scope"/>
         <provider android:name=".PanelProvider" android:authorities="top.kyarurat.signallab.control" android:exported="true" android:grantUriPermissions="true"/>
         <activity android:name=".CaptureActivity" android:exported="true" android:excludeFromRecents="true" android:configChanges="orientation|screenSize|keyboardHidden" />
+        <activity android:name=".LocationSettingsActivity" android:exported="false" android:windowSoftInputMode="stateAlwaysHidden|adjustResize"/>
+        <activity android:name=".SimulationMapActivity" android:exported="false"/>
+        <activity android:name=".PermissionsActivity" android:exported="false"/>
+        <service android:name="com.amap.api.location.APSService" android:exported="false"/>
         <receiver android:name=".OnBoot" android:exported="false">
             <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED"/><action android:name="android.intent.action.MY_PACKAGE_REPLACED"/></intent-filter>
         </receiver>

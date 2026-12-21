@@ -1,18 +1,16 @@
 // Fresh, foreground, real captures. No raw signal data written to the console or PC files.
-import {shell,activity,panel,request,assert,wait,launch,finish,idle,until} from './test-device.mjs';
-const base=await idle();
-const originalMarker=base.mockMarker!==false;
+import {randomUUID} from 'node:crypto';
+import {isDeepStrictEqual} from 'node:util';
+import {shell,activity,panel,request,assert,launch,finish,idle,until,captureTimeout} from './test-device.mjs';
+const base=await idle({requireMarker:true});
+assert(base.captureProtocol===2,'请先更新手机端信号台和电脑端 web.mjs');
 const all=process.argv.includes('--all');
 const slots=all?Array.from({length:10},(_,i)=>i+1):[1,10];
 const owned=new Map();
 assert(slots.every(i=>!base.env.slots.some(s=>s.slot===i)),'测试需要空槽位，不会覆盖原环境');
-let s=base;
+let s=base, captureId;
 async function change(op,fields) {
   s=await request(op,{revision:s.revision,...fields});
-}
-async function mark(enabled) {
-  await change('mark',{mockMarker:enabled});
-  assert(s.mockMarker===enabled && !Object.hasOwn(s.config.gps,'mockMarker'),'全局标记未持久化或写入了通道数据');
 }
 async function activate(slot) {
   await change('activate',{slot});
@@ -20,7 +18,7 @@ async function activate(slot) {
   const stored=s.env.slots.find(v=>v.slot===slot);
   assert(s.config.gps.on===stored.gps && s.config.gps.fallback===stored.gps);
   assert(s.config.wifi.on===!!(stored.connection||stored.wifi) && s.config.ble.on===!!stored.ble);
-  assert(s.mockMarker===false && !Object.hasOwn(s.config.gps,'mockMarker'),'环境回放不应恢复模拟位置标记');
+  assert(s.mockMarker===true && !Object.hasOwn(s.config.gps,'mockMarker'),'环境回放不应恢复模拟位置标记');
   return stored;
 }
 async function remove(slot){
@@ -29,26 +27,35 @@ async function remove(slot){
   owned.delete(slot);
 }
 try {
-  finish();
+  await finish();
   await assert.rejects(request('activate',{revision:s.revision,slot:11}),/检查输入|槽位/);
-  await mark(false);
-  console.log('PASS  关闭全局模拟位置标记后再开始采集');
+
   for(const slot of slots) {
-    await change('capture');
-    assert(s.env.capturing && !s.ticket);
+    captureId=randomUUID();
+    await change('capture',{captureId});
+    assert(s.env.capturing && s.env.captureId===captureId && !s.ticket);
     const ready=await until(async()=>{
       const r=await request('state');
-      assert(r.revision===s.revision);
+      assert(r.revision===s.revision && (!r.env.capturing || r.env.captureId===captureId),'采集归属已改变');
       return !r.env.capturing && r;
-    },'采集未结束，请检查设备权限和前台状态',25000);
+    },'采集未结束，请检查设备权限和前台状态',captureTimeout);
     const draft=ready.env.draft;
-    assert(draft && (draft.wifi||draft.connection||draft.ble||draft.gps),'本次没有有效数据');
+    assert(draft?.captureId===captureId,'未收到本次采集的草稿');
+    assert(draft.gps ? ['gps','fused','network','amap'].includes(draft.gpsSource) : draft.gpsSource==='',
+        '草稿的位置来源与坐标状态不符');
+    assert(draft.wifi||draft.connection||draft.ble||draft.gps||draft.hasNetwork||draft.cells>0,'本次没有有效数据');
+    assert(!draft.hasPublicIp && !draft.publicIpStatus,'未选择公网 IP 时不应发起外部查询');
     const name='实机自检 '+draft.capturedAt;
-    await change('store',{slot,name,capturedAt:draft.capturedAt});
+    await change('store',{slot,name,captureId,capturedAt:draft.capturedAt});
+    captureId=undefined;
     owned.set(slot,name);
+    assert(s.env.slots.find(v=>v.slot===slot)?.gpsSource===draft.gpsSource,'快照丢失了定位来源');
     assert(!s.env.draft && s.env.slots.length===base.env.slots.length+owned.size);
-    console.log('PASS  槽位 '+slot+'  有定位 '+draft.gps+'  WLAN 连接 '+draft.connection+'  热点 '+draft.wifi+'  BLE '+draft.ble);
+    console.log('PASS  槽位 '+slot+'  有定位 '+draft.gps+'  WLAN 连接 '+draft.connection+
+      '  热点 '+draft.wifi+'  BLE '+draft.ble+'  小区 '+draft.cells+'  网络 '+draft.networkStatus);
   }
+  const beforeRestart=await idle({requireMarker:true});
+  assert(beforeRestart.revision===s.revision,'配置已改变，取消重启');
   shell('am','force-stop',panel);
   shell('am','start','-W','-n',panel+'/.PanelActivity');
   const loaded=await request('state');
@@ -87,10 +94,24 @@ try {
   console.log('PASS  删除激活槽位后恢复原始通道');
 } finally {
   try {
-    for(const slot of [...owned.keys()])await remove(slot);
-    if(s.revision!==base.revision)await change('apply',{config:base.config});
-    if(s.mockMarker!==originalMarker)await mark(originalMarker);
-    assert(s.env.slots.length===base.env.slots.length && !s.env.active);
+    const check=async()=>{
+      const r=await request('state');
+      assert(r.revision===s.revision && !r.capturePause?.active &&
+        (!r.env.capturing || (captureId && r.env.captureId===captureId)) &&
+        (!r.env.draft || (captureId && r.env.draft.captureId===captureId)),
+        '另一端已更新设置或开始采集，停止清理以保留当前数据');
+      return r;
+    };
+    const end=await until(async()=>{const r=await check();return !r.env.capturing && r;},
+      '本次采集仍在进行，请在手机上确认',captureTimeout);
+    try {
+      if(end.env.draft)await change('discard',{captureId,capturedAt:end.env.draft.capturedAt});
+    } finally {
+      for(const slot of [...owned.keys()])await remove(slot);
+      if(!isDeepStrictEqual(s.config,base.config))await change('apply',{config:base.config});
+    }
+    assert(isDeepStrictEqual(s.env.slots,base.env.slots) && !s.env.active && !s.env.draft &&
+        s.mockMarker===true && isDeepStrictEqual(s.config,base.config),'环境清理不完整');
     console.log('PASS  清理测试槽位并恢复原配置');
-  } finally {finish();}
+  } finally {await finish();}
 }

@@ -1,0 +1,26 @@
+#Requires -Version 7.2
+# Host-side test of the production snapshot model with Android's JSON API and in-memory storage.
+$ErrorActionPreference='Stop'
+$work=Join-Path $PSScriptRoot ('.build/snapshot-replay/'+[guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($work)
+$name='android-json-0.0.20131108.vaadin1.jar'
+$jar=Join-Path $PSScriptRoot ".build/$name"
+$expected='DFB7BAE2F404CFE0B72B4D23944698CB716B7665171812A0A4D0F5926C0FAC79'
+if(!(Test-Path -LiteralPath $jar -PathType Leaf)){
+    $url="https://repo.maven.apache.org/maven2/com/vaadin/external/google/android-json/0.0.20131108.vaadin1/$name"
+    $temp=Join-Path $work $name
+    & curl.exe --fail --silent --show-error --retry 2 --output $temp $url
+    if($LASTEXITCODE -or (Get-FileHash -LiteralPath $temp).Hash -ne $expected){throw "Invalid $name"}
+    [IO.File]::Copy($temp,$jar)
+}
+if((Get-FileHash -LiteralPath $jar).Hash -ne $expected){throw "Invalid $name"}
+$src=Join-Path $PSScriptRoot 'module/src/top/kyarurat/signallab/Environments.java'
+$copy=Join-Path $work 'Environments.java'
+# Only the Android clock and preference imports are replaced by package-local doubles.
+Get-Content -LiteralPath $src -Encoding utf8 | Where-Object {$_ -notmatch '^import android\.'} | Set-Content -LiteralPath $copy -Encoding utf8NoBOM
+$test=Join-Path $PSScriptRoot 'tests/snapshot-replay/SnapshotCheck.java'
+$jdk=if($env:JAVA_HOME){Join-Path $env:JAVA_HOME 'bin'}else{Split-Path (Get-Command javac.exe).Source}
+& (Join-Path $jdk 'javac.exe') --release 8 -encoding UTF-8 -proc:none -classpath $jar -d $work $copy $test
+if($LASTEXITCODE){throw 'Snapshot test compilation failed'}
+& (Join-Path $jdk 'java.exe') -cp "$work;$jar" top.kyarurat.signallab.SnapshotCheck
+if($LASTEXITCODE){throw 'Snapshot model regression'}

@@ -1,8 +1,7 @@
 #Requires -Version 7.2
 # Compile and run the module's pure permission/AppOps policy. No device is needed.
 $ErrorActionPreference='Stop'
-$folder=Join-Path $PSScriptRoot '.build\location-policy'
-if(Test-Path -LiteralPath $folder){Remove-Item -LiteralPath $folder -Recurse -Force}
+$folder=Join-Path $PSScriptRoot ".build\location-policy\$([guid]::NewGuid().ToString('N'))"
 [void][IO.Directory]::CreateDirectory($folder)
 $source=Join-Path $PSScriptRoot 'module/src/top/kyarurat/signallab/LocationAccess.java'
 $test=Join-Path $folder 'LocationAccessCheck.java'

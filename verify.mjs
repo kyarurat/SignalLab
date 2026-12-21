@@ -10,7 +10,7 @@ async function expectProbe(lines){
   }
   throw Error('探针返回值未在限定时间内达到期望，请检查 LSPosed 作用域、前台及权限');
 }
-const base=await idle();
+const base=await idle({requireMarker:true});
 const defaults=['lat=31.230400 lon=121.473700 accuracy=10.0 satellites=8',
   'ssid="ProbeWiFi" bssid=02:11:22:33:44:66 rssi=-55','address=02:11:22:33:44:55 rssi=-62'];
 const testConfig={gps:{on:true,lat:39.9042,lon:116.4074,accuracy:4,satelliteLimit:3},
@@ -48,6 +48,6 @@ try{
       console.log('PASS  原配置与原始样本恢复');
     }
   } finally {
-    finish();
+    await finish();
   }
 }

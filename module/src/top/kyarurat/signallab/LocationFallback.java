@@ -51,8 +51,9 @@ final class LocationFallback {
     private static void remember(Location l){
         synchronized(own){
             own.removeIf(ref->ref.get()==null);
-            if(own.size()>=OWN_LIMIT)own.removeFirst();
-            own.addLast(new WeakReference<>(l));
+            // List.removeFirst/addLast were added in API 35. This module also runs on API 31–34.
+            if(own.size()>=OWN_LIMIT)own.remove(0);
+            own.add(new WeakReference<>(l));
         }
     }
     private static boolean supported(String provider){
@@ -355,7 +356,28 @@ final class LocationFallback {
                 if(f!=null&&permitted((LocationManager)p.thisObject,provider))p.setResult(fix(f,provider,"缓存查询"));
             }
         });
-        XposedHelpers.findAndHookMethod(LocationManager.class,"getCurrentLocation",String.class,
+        installSingleRequest();
+    }
+
+    private static void installSingleRequest(){
+        // Never replace the caller's cancellation token without a working forwarding hook.
+        XC_MethodHook.Unhook forwarding=null;
+        try {
+            forwarding=XposedHelpers.findAndHookMethod(CancellationSignal.class,"cancel",new XC_MethodHook(){
+                @Override protected void afterHookedMethod(MethodHookParam p){
+                    cancelFor((CancellationSignal)p.thisObject);
+                }
+            });
+            if(forwarding!=null && hookCurrentLocation()!=null)return;
+        } catch(Throwable unavailable){
+            // The stream and last-known-location hooks are independent of this pair.
+        }
+        if(forwarding!=null)forwarding.unhook();
+        XposedBridge.log("SignalLab: single-fix hooks unavailable, using system getCurrentLocation");
+    }
+
+    private static XC_MethodHook.Unhook hookCurrentLocation(){
+        return XposedHelpers.findAndHookMethod(LocationManager.class,"getCurrentLocation",String.class,
             LocationRequest.class,CancellationSignal.class,Executor.class,Consumer.class,new XC_MethodHook(){
                 @SuppressWarnings("unchecked")
                 @Override protected void beforeHookedMethod(MethodHookParam p){
@@ -373,12 +395,5 @@ final class LocationFallback {
                     else if(worker!=null)worker.postDelayed(one,WAIT_MS);
                 }
             });
-        try {
-            XposedHelpers.findAndHookMethod(CancellationSignal.class,"cancel",new XC_MethodHook(){
-                @Override protected void afterHookedMethod(MethodHookParam p){
-                    cancelFor((CancellationSignal)p.thisObject);
-                }
-            });
-        } catch(Throwable unavailable){XposedBridge.log("SignalLab: cancellation forwarding unavailable");}
     }
 }

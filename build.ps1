@@ -69,6 +69,10 @@ Expand-ToolFiles $buildTools 'android-16' @('aapt2.exe', 'lib/d8.jar', 'lib/apks
 $androidJar = Join-Path $tools 'android-36/android.jar'
 $bt = Join-Path $tools 'android-16'
 $xposedJar = Get-VerifiedTool 'https://api.xposed.info/de/robv/android/xposed/api/82/api-82.jar' 'F48C635F1C7469FDEC0E00AD2EA0B7A6B2F5B55065784A35B7CA3A84615E8E25'
+# The combined Android SDK supplies one copy of the common libraries, assets and native code.
+# Credentials are entered on the phone and never passed to this build.
+$amapVersion = '11.3.100_loc11.3.101_sea9.8.1'
+$amapJar = Get-VerifiedTool "https://repo.maven.apache.org/maven2/com/amap/api/3dmap-location-search/$amapVersion/3dmap-location-search-$amapVersion.jar" '4A3BF1C9863A8853908CB8A5C9D0BF274D894DC3AFFCF0E38009402C8C2387A6'
 
 if ($PrepareOnly) { Write-Host 'Build tools ready.'; return }
 
@@ -126,15 +130,19 @@ function Build-SignalApk {
     $dexArgs = @('-cp', "$bt\lib\d8.jar", 'com.android.tools.r8.D8', '--release', '--min-api', "$minApi",
         '--lib', $androidJar, '--output', "$work\dex")
     # Xposed is supplied by LSPosed at runtime. Never include API stubs in classes.jar.
-    $javacArgs += @('-classpath', $xposedJar)
+    $javacArgs += @('-classpath', "$xposedJar;$amapJar")
     $dexArgs += @('--classpath', $xposedJar)
     Invoke-BuildTool "$jdk\javac.exe" ($javacArgs + $sources)
     Invoke-BuildTool "$jdk\jar.exe" @('cf', "$work\classes.jar", '-C', "$work\classes", '.')
-    Invoke-BuildTool "$jdk\java.exe" ($dexArgs + "$work\classes.jar")
+    Invoke-BuildTool "$jdk\java.exe" ($dexArgs + @("$work\classes.jar", $amapJar))
     if (!(Test-Path -LiteralPath "$work\dex\classes.dex")) { throw 'D8 produced no classes.dex' }
     # AAPT2 on Windows can use backslashes for nested assets. jar preserves APK-style slashes.
-    $packArgs = @('uf', "$work\base.apk", '-C', "$work\dex", '.')
-    if (Test-Path -LiteralPath "$sourceDir\assets" -PathType Container) { $packArgs += @('-C', $sourceDir, 'assets') }
+    Push-Location -LiteralPath $work
+    try {
+        Invoke-BuildTool "$jdk\jar.exe" @('xf', $amapJar, 'assets/', 'lib/')
+        Copy-Item -LiteralPath "$sourceDir\assets" -Destination $work -Recurse -Force
+    } finally { Pop-Location }
+    $packArgs = @('uf', "$work\base.apk", '-C', "$work\dex", '.', '-C', $work, 'assets', '-C', $work, 'lib')
     Invoke-BuildTool "$jdk\jar.exe" $packArgs
     Invoke-BuildTool "$bt\zipalign.exe" @('4', "$work\base.apk", "$work\aligned.apk")
     $signer = @('-jar', "$bt\lib\apksigner.jar")

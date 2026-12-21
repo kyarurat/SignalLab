@@ -18,7 +18,7 @@ const FILES = new Map([
   ['/style.css', ['style.css', 'text/css']],
 ]);
 const OPS = new Set(['state', 'apps', 'select', 'apply', 'reset', 'launch', 'manager',
-  'mark', 'capture', 'captureCancel', 'store', 'activate', 'delete']);
+  'mark', 'capture', 'captureCancel', 'discard', 'store', 'activate', 'delete']);
 const PACKAGE = /^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$/;
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 const run = promisify(execFile);
@@ -30,12 +30,12 @@ class PanelError extends Error {
   }
 }
 
-async function adb(args) {
+async function adb(args, includeStderr = false) {
   try {
-    const { stdout } = await run('adb', args, {
+    const { stdout, stderr } = await run('adb', args, {
       shell: false, windowsHide: true, encoding: 'utf8', timeout: 8000, maxBuffer: 2 * 1024 * 1024,
     });
-    return stdout;
+    return includeStderr ? `${stdout}\n${stderr}` : stdout;
   } catch (e) {
     if (e.code === 'ENOENT') throw new PanelError(503, '找不到 adb，请检查电脑上的平台工具和 PATH。');
     if (e.killed) throw new PanelError(504, '手机响应超时，请检查 USB 连接。');
@@ -71,16 +71,16 @@ export function deviceSelector(configured = process.env.ANDROID_SERIAL) {
 
 const selectDevice = deviceSelector();
 
-async function dispatch(request, serial) {
+export async function dispatch(request, serial, runAdb = adb) {
   const body = Buffer.from(JSON.stringify(request), 'utf8');
   if (body.length > LIMIT) throw new PanelError(413, '请求内容过大。');
   const prefix = ['-s', serial, 'shell'];
   if (request.op === 'manager') {
     // adb joins the remote command arguments. Quote only this fixed su command.
-    await adb([...prefix, 'su', '-c', "'sh /data/adb/modules/zygisk_lsposed/action.sh'"]);
+    await runAdb([...prefix, 'su', '-c', "'sh /data/adb/modules/zygisk_lsposed/action.sh'"]);
     return { ok: true };
   }
-  const output = await adb([...prefix, 'content', 'call', '--uri', 'content://top.kyarurat.signallab.control',
+  const output = await runAdb([...prefix, 'content', 'call', '--uri', 'content://top.kyarurat.signallab.control',
     '--method', 'admin', '--arg', body.toString('base64url')]);
   const encoded = output.match(/Bundle\[\{data=([A-Za-z0-9_-]+)\}\]/)?.[1];
   if (!encoded) throw new PanelError(502, '无法连接信号台，请确认手机已安装并打开模块。');
@@ -95,10 +95,24 @@ async function dispatch(request, serial) {
     // A capture that first has to pause location simulation returns a progress
     // object without a ticket. Only claim/start once the phone has issued one.
     if (result.ticket !== undefined) {
-      if (!/^[a-f0-9-]{36}$/.test(result.ticket)) throw new PanelError(409, '请先升级手机端信号台。');
-      const started=await adb([...prefix,'am','start','-n','top.kyarurat.signallab/.CaptureActivity','--es','ticket',result.ticket]);
+      const { ticket, pkg, revision } = result;
       delete result.ticket;
-      if (/^Error\b|Exception occurred/im.test(started)) throw new PanelError(502,'无法打开采集页面，请检查手机。');
+      if (typeof ticket !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(ticket)) {
+        throw new PanelError(409, '请先升级手机端信号台。');
+      }
+      try {
+        const started = await runAdb([...prefix, 'am', 'start', '-n',
+          'top.kyarurat.signallab/.CaptureActivity', '--es', 'ticket', ticket], true);
+        if (/^\s*(Error\b|Failure\b|Warning: Activity not started)|Exception occurred|SecurityException|Permission Denial/im.test(started)) {
+          throw new PanelError(502, '无法打开采集页面，请检查手机。');
+        }
+      } catch (err) {
+        // Only the issuing request holds this launch ticket. If the Activity
+        // already started, the phone rejects the abort. A lost USB link is
+        // covered by the phone's independent launch timeout.
+        await dispatch({ op: 'captureAbort', pkg, revision, ticket }, serial, runAdb).catch(() => {});
+        throw err;
+      }
     } else if (!result.capturePause?.active) {
       throw new PanelError(409, '请先升级手机端信号台。');
     }
@@ -109,7 +123,7 @@ async function dispatch(request, serial) {
         (Object.hasOwn(request, 'pkg') && pkg !== request.pkg)) {
       throw new PanelError(409, '目标应用未通过验证，请重新选择。');
     }
-    const started = await adb([...prefix, 'am', 'start', '-a', 'android.intent.action.MAIN',
+    const started = await runAdb([...prefix, 'am', 'start', '-a', 'android.intent.action.MAIN',
       '-c', 'android.intent.category.LAUNCHER', '-p', pkg]);
     if (/^Error\b|Exception occurred/im.test(started)) throw new PanelError(502, '无法打开目标应用，请确认它有可用的启动入口。');
   }
@@ -166,7 +180,10 @@ const server = createServer({ maxHeaderSize: 8192, headersTimeout: 5000, request
       // test writes. The regular panel does not send this header.
       if (req.url === '/api/test' && !expected) throw new PanelError(403, '缺少测试设备标识。');
       const device = selectDevice(await adb(['devices', '-l']), expected);
-      if (expected) res.setHeader('X-Signal-Device', device.proof);
+      if (expected) {
+        res.setHeader('X-Signal-Device', device.proof);
+        res.setHeader('X-Signal-Capture', '2');
+      }
       return json(res, 200, await dispatch(request, device.serial));
     }
     const file = FILES.get(req.url);

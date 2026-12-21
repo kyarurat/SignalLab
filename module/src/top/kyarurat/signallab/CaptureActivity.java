@@ -16,6 +16,8 @@ import android.graphics.drawable.GradientDrawable;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.net.wifi.ScanResult;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
@@ -46,48 +48,40 @@ import org.json.JSONObject;
 /** Collect only in the foreground, in the controller process, independently of the target app. */
 @SuppressWarnings("deprecation")
 public final class CaptureActivity extends Activity {
-    private static final int REQUEST=701, DURATION=12000, MAX_AGE=120000, LIMIT=64;
+    private static final int DURATION=12000, MAX_AGE=120000, LIMIT=64;
     private static final int INK=0xff17333c, MUTED=0xff50676e, GREEN=0xff006d5b;
     private static final Pattern MAC=Pattern.compile("[0-9A-F]{2}(:[0-9A-F]{2}){5}");
     private final Handler main=new Handler(Looper.getMainLooper());
     private final Map<String,Signal> wifi=new HashMap<>(), ble=new HashMap<>();
     private String ticket;
-    private boolean waiting, resumed, active, ended;
+    private boolean resumed, active, ended;
     private long start, nextWifi;
     private LocationManager lm;
     private WifiManager wm;
     private BluetoothLeScanner scanner;
     private Signal connection;
     private Fix best;
-    private String noFix="等待位置", noWifi="暂无近期热点", noBle="等待附近广播";
-    private TextView timer, position, networks, devices;
+    private int duration=DURATION, providers;
+    private String noFix="没有可用的定位服务", noWifi="暂无近期热点", noBle="等待附近广播";
+    private String amapStatus="";
+    private AmapFixSource amap;
+    private TextView timer, position, networks, devices, radio, link;
+    private Thread snapshotReader;
+    private JSONObject linkData, cellData;
+    private boolean checkingIp;
     private ProgressBar progress;
-    private Button done;
+    private Button done,extend;
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         ticket=getIntent().getStringExtra("ticket");
-        if (ticket==null || !PanelProvider.validTicket(ticket)) {
+        if (ticket==null || !PanelProvider.claimCapture(ticket)) {
             ended=true;
             finish();
             return;
         }
         getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         buildView();
-        ArrayList<String> ask=new ArrayList<>();
-        if (!granted(Manifest.permission.ACCESS_FINE_LOCATION)) {
-            ask.add(Manifest.permission.ACCESS_COARSE_LOCATION);
-            ask.add(Manifest.permission.ACCESS_FINE_LOCATION);
-        }
-        if (Build.VERSION.SDK_INT>=31) {
-            if (!granted(Manifest.permission.BLUETOOTH_SCAN)) ask.add(Manifest.permission.BLUETOOTH_SCAN);
-            if (!granted(Manifest.permission.BLUETOOTH_CONNECT)) ask.add(Manifest.permission.BLUETOOTH_CONNECT);
-        }
-        if (!ask.isEmpty()) {
-            waiting=true;
-            try { requestPermissions(ask.toArray(new String[0]),REQUEST); }
-            catch(RuntimeException ex) { complete(false); }
-        }
     }
     private boolean granted(String p) { return checkSelfPermission(p)==PackageManager.PERMISSION_GRANTED; }
     private boolean canScanBle() {
@@ -95,29 +89,22 @@ public final class CaptureActivity extends Activity {
                 ? granted(Manifest.permission.BLUETOOTH_SCAN) && granted(Manifest.permission.BLUETOOTH_CONNECT)
                 : granted(Manifest.permission.ACCESS_FINE_LOCATION);
     }
-    @Override public void onRequestPermissionsResult(int code,String[] names,int[] results) {
-        super.onRequestPermissionsResult(code,names,results);
-        if (code==REQUEST) {
-            waiting=false;
-            if (results.length==0) complete(false);
-            else beginIfReady();
-        }
-    }
     @Override protected void onResume() {
         super.onResume();
         resumed=true;
         beginIfReady();
     }
     private void beginIfReady() {
-        if (!resumed || waiting || ended || active) return;
+        if (!resumed || ended || active) return;
         boolean fine=granted(Manifest.permission.ACCESS_FINE_LOCATION);
         boolean location=fine || granted(Manifest.permission.ACCESS_COARSE_LOCATION);
-        if (!PanelProvider.validTicket(ticket) || (!location && !canScanBle())) {
+        if (!PanelProvider.validTicket(ticket)) {
             complete(false);
             return;
         }
         active=true;
         start=SystemClock.elapsedRealtime();
+        readSnapshot();
         lm=getSystemService(LocationManager.class);
         wm=getApplicationContext().getSystemService(WifiManager.class);
         if (location && lm!=null) {
@@ -127,12 +114,78 @@ public final class CaptureActivity extends Activity {
                     if (fine) subscribe("gps");
                     subscribe("network");
                     subscribe("fused");
+                    if(fine)startAmap();
+                    else if(AmapSettings.enabled(this))amapStatus="需要精确定位权限";
                 }
             } catch(RuntimeException ex) { noFix="定位不可用"; }
         } else noFix="未获定位权限";
         if (!fine) noWifi="未获精确定位权限";
         if (canScanBle()) startBle(); else noBle="未获扫描权限";
         tick.run();
+    }
+    private void startAmap() {
+        String key=AmapSettings.keyIfEnabled(this);
+        if(key==null)return;
+        amapStatus="正在请求一次定位";
+        amap=new AmapFixSource();
+        amap.start(getApplicationContext(),key,(point,status)->{
+            if(!active)return;
+            amapStatus=point!=null && !consider(point)?"位置过期或精度无效":status;
+        });
+    }
+    private Network defaultNetwork() {
+        try { return getSystemService(ConnectivityManager.class).getActiveNetwork(); }
+        catch(RuntimeException unavailable) { return null; }
+    }
+    private void readSnapshot() {
+        final boolean lookup=PanelProvider.requestPublicIp(ticket);
+        checkingIp=lookup;
+        snapshotReader=new Thread(()->{
+            Network before=defaultNetwork();
+            JSONObject observation=NetworkSnapshot.read(getApplicationContext());
+            JSONObject net=observation.optJSONObject("network");
+            main.post(()->{
+                if(!active)return;
+                linkData=net;
+                cellData=observation.optJSONObject("cells");
+            });
+            if(!lookup || net==null || Thread.currentThread().isInterrupted())return;
+            // Keep the local result available even if DNS or TLS stalls.
+            try {
+                JSONObject query=new JSONObject().put("network",new JSONObject()
+                        .put("available",net.optBoolean("available")));
+                if(before!=null && before.equals(defaultNetwork()))NetworkSnapshot.queryPublicIp(query);
+                JSONObject answer=query.getJSONObject("network");
+                boolean same=before!=null && before.equals(defaultNetwork());
+                main.post(()->{
+                    if(!active)return;
+                    checkingIp=false;
+                    try {
+                        String status=before==null?"offline":same?answer.optString("publicIpStatus","error"):"changed";
+                        net.put("publicIpStatus",status);
+                        if("ok".equals(status))net.put("publicIp",answer.getString("publicIp"));
+                    } catch(JSONException ignored) {}
+                });
+            } catch(JSONException ignored) {}
+        },"SnapshotReader");
+        snapshotReader.start();
+    }
+    private void showSnapshot() {
+        if(cellData!=null){
+            String status=cellData.optString("status");
+            int cells=Environments.count(cellData,"items");
+            String summary=cells>0?cells+" 个小区":"permission".equals(status)?"需要精确定位权限":
+                    "empty".equals(status)?"未收到小区信息":"当前不可用";
+            radio.setText("基站     "+summary);
+        }
+        if(linkData!=null){
+            String type=Environments.networkType(linkData);
+            String summary="offline".equals(linkData.optString("status"))?"信号台没有可用网络":
+                    type.isEmpty()?"当前不可用":type+" · "+Environments.count(linkData,"addresses")+" 个地址";
+            if(checkingIp)summary+=" · 查询公网 IP 中";
+            else if(linkData.has("publicIpStatus"))summary+=linkData.has("publicIp")?" · 已查到公网 IP":" · 未查到公网 IP";
+            link.setText("网络     "+summary);
+        }
     }
     @Override protected void onPause() {
         resumed=false;
@@ -148,21 +201,25 @@ public final class CaptureActivity extends Activity {
             if (!active) return;
             if (!PanelProvider.validTicket(ticket)) { complete(false); return; }
             long now=SystemClock.elapsedRealtime();
-            int elapsed=(int)Math.min(DURATION,now-start);
-            if (now>=nextWifi || elapsed>=DURATION) {
+            int elapsed=(int)Math.min(duration,now-start);
+            if (now>=nextWifi || elapsed>=duration) {
                 readWifi();
                 nextWifi=now+4000;
             }
             prune();
-            if (elapsed>=DURATION) { complete(true); return; }
-            timer.setText("采集中，剩余 "+((DURATION-elapsed+999)/1000)+" 秒");
+            if (elapsed>=duration) { complete(true); return; }
+            timer.setText("采集中，剩余 "+((duration-elapsed+999)/1000)+" 秒");
             progress.setProgress(elapsed);
-            position.setText("位置     "+(best==null ? noFix : "已获取 1 个位置"));
+            String fix=best==null?noFix:best.source()+" · 精度约 "+Math.round(best.accuracy)+" 米";
+            position.setText("位置     "+fix+(amapStatus.isEmpty()?"":"\n高德     "+amapStatus));
+            extend.setVisibility(best==null && providers>0 && duration==DURATION
+                    ?android.view.View.VISIBLE:android.view.View.GONE);
             networks.setText("WLAN     "+(connection==null ? "" : "已连接  ·  ")
                     +(wifi.isEmpty() ? noWifi : wifi.size()+" 个热点"));
             devices.setText("蓝牙     "+(ble.isEmpty() ? noBle : ble.size()+" 个广播设备"));
-            done.setEnabled(best!=null || connection!=null || !wifi.isEmpty() || !ble.isEmpty());
-            main.postDelayed(this,Math.min(300,DURATION-elapsed));
+            showSnapshot();
+            done.setEnabled(!checkingIp && (linkData!=null || best!=null || connection!=null || !wifi.isEmpty() || !ble.isEmpty()));
+            main.postDelayed(this,Math.min(300,duration-elapsed));
         }
     };
 
@@ -177,9 +234,13 @@ public final class CaptureActivity extends Activity {
         }
         boolean valid() {
             long age=System.currentTimeMillis()-time;
-            return ("gps".equals(provider) || "network".equals(provider) || "fused".equals(provider))
+            return ("gps".equals(provider) || "network".equals(provider) || "fused".equals(provider) || "amap".equals(provider))
                     && lat>=-90 && lat<=90 && lon>=-180 && lon<=180 && accuracy>0
                     && Float.isFinite(accuracy) && age>=-2000 && age<=MAX_AGE && fresh(elapsed);
+        }
+        String source() {
+            return "amap".equals(provider)?"高德定位":"gps".equals(provider)?"卫星定位":
+                    "network".equals(provider)?"网络定位":"融合定位";
         }
         // Prefer accuracy unless a significant age difference offsets it.
         double cost(long now) { return accuracy+Math.max(0,now-elapsed)/1000.0; }
@@ -192,20 +253,29 @@ public final class CaptureActivity extends Activity {
         try {
             if(!lm.isProviderEnabled(provider)) return;
             lm.requestLocationUpdates(provider,1000,0,locations,Looper.getMainLooper());
+            if(++providers==1)noFix="暂无近期坐标，正等待系统定位";
             consider(lm.getLastKnownLocation(provider));
         } catch (RuntimeException ignored) { }
     }
     private final LocationListener locations=this::consider;
-    private void consider(Location value) {
-        if(!active || value==null || !value.hasAccuracy()) return;
+    private boolean consider(Location value) {
+        if(!active || value==null)return false;
         try {
-            if(Build.VERSION.SDK_INT>=31 ? value.isMock() : value.isFromMockProvider()) return;
             Bundle extras=value.getExtras();
-            if(extras!=null && extras.getBoolean("top.kyarurat.signallab.synthetic",false)) return;
+            if((Build.VERSION.SDK_INT>=31 ? value.isMock() : value.isFromMockProvider()) ||
+                    (extras!=null && extras.getBoolean("top.kyarurat.signallab.synthetic",false))){
+                noFix="已忽略模拟位置，等待真实坐标";
+                return false;
+            }
             Fix fix=new Fix(value);
+            if(!value.hasAccuracy() || !fix.valid()){
+                if(!"amap".equals(fix.provider))noFix="已有坐标过期或精度无效，等待更新";
+                return false;
+            }
             long now=SystemClock.elapsedRealtime();
-            if (fix.valid() && (best==null || !best.valid() || fix.cost(now)<=best.cost(now))) best=fix;
-        } catch (RuntimeException ignored) { }
+            if (best==null || !best.valid() || fix.cost(now)<=best.cost(now)) best=fix;
+            return true;
+        } catch (RuntimeException ignored) {return false;}
     }
     private static boolean fresh(long elapsed) {
         long age=SystemClock.elapsedRealtime()-elapsed;
@@ -319,7 +389,9 @@ public final class CaptureActivity extends Activity {
         if(ended) return;
         ended=true;
         active=false;
+        if(snapshotReader!=null)snapshotReader.interrupt();
         main.removeCallbacks(tick);
+        if(amap!=null)amap.stop();
         if(lm!=null) try { lm.removeUpdates(locations); } catch(RuntimeException ignored) { }
         if(scanner!=null) try { scanner.stopScan(callback); } catch(RuntimeException ignored) { }
         JSONObject data=null;
@@ -328,7 +400,15 @@ public final class CaptureActivity extends Activity {
             try {
                 JSONObject result=new JSONObject().put("wifi",sorted(wifi,true)).put("ble",sorted(ble,false));
                 if(best!=null) result.put("gps",best.json());
+                else if(!amapStatus.isEmpty())result.put("gpsNote","高德"+(
+                        "正在请求一次定位".equals(amapStatus)?"尚未返回坐标":amapStatus));
+                else result.put("gpsNote",noFix.startsWith("暂无近期")?"系统未返回近期坐标":noFix);
                 if(connection!=null) result.put("connection",connection.json(true));
+                if(linkData!=null){
+                    if(checkingIp)linkData.put("publicIpStatus","timeout");
+                    result.put("network",linkData);
+                }
+                if(cellData!=null)result.put("cells",cellData);
                 data=result;
             } catch (JSONException ignored) { }
         }
@@ -361,7 +441,7 @@ public final class CaptureActivity extends Activity {
         layout.setOrientation(LinearLayout.VERTICAL);
         layout.setGravity(Gravity.CENTER_VERTICAL);
         page.addView(layout);
-        line(layout,"信号台   /   环境采集",14,GREEN,true);
+        line(layout,"信号台   /   环境快照",14,GREEN,true);
         timer=line(layout,"等待授权",25,INK,true);
         progress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);
         progress.setMax(DURATION);
@@ -379,7 +459,20 @@ public final class CaptureActivity extends Activity {
         position=line(card,"位置",16,INK,true);
         networks=line(card,"WLAN",16,INK,true);
         devices=line(card,"蓝牙",16,INK,true);
-        line(layout,"读取最近两分钟内的系统位置和 WLAN 缓存，并监听附近蓝牙广播。无定位结果时仍可保存无线环境。离开此页将取消采集。",14,MUTED,false);
+        radio=line(card,"基站     正在读取",16,INK,true);
+        link=line(card,"网络     正在读取",16,INK,true);
+        line(layout,"读取最近两分钟的位置和 WLAN 缓存、附近蓝牙广播、系统可见的小区和当前网络。没有定位或 SIM 卡也能保存快照。离开此页会取消采集。",14,MUTED,false);
+        extend=new Button(this);
+        extend.setText("再等 30 秒");
+        extend.setTextColor(GREEN);
+        extend.setVisibility(android.view.View.GONE);
+        extend.setOnClickListener(v->{
+            if(!active || duration!=DURATION)return;
+            duration+=30000;
+            progress.setMax(duration);
+            extend.setVisibility(android.view.View.GONE);
+        });
+        layout.addView(extend,new LinearLayout.LayoutParams(-1,dp(52)));
         LinearLayout actions=new LinearLayout(this);
         Button cancel=new Button(this);
         cancel.setText("取消"); cancel.setOnClickListener(v->complete(false));

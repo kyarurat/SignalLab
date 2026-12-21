@@ -5,6 +5,8 @@ import {setTimeout as wait} from 'node:timers/promises';
 import {deviceSelector} from './web.mjs';
 
 const pkg = 'top.kyarurat.signalprobe';
+// A 12 s foreground capture can be extended once by 30 s on the phone.
+export const captureTimeout = 60000;
 const origin = 'http://127.0.0.1:8765';
 const adb = (...args) => execFileSync('adb', args, {encoding:'utf8', windowsHide:true,timeout:15000});
 const selectDevice = deviceSelector();
@@ -29,6 +31,8 @@ async function request(op,extra={}) {
   const data=await r.json();
   if(!r.ok || data.error) throw Error(data.error || '本地服务请求失败');
   assert(r.headers.get('x-signal-device') === proof, '未收到匹配的设备标识，请检查本机服务版本');
+  // Older Web processes forward the new phone's state but cannot discard drafts.
+  if(r.headers.get('x-signal-capture')!=='2')delete data.captureProtocol;
   assert.equal(data.pkg,pkg,'控制台目标已改变，停止测试');
   checked = proof;
   return data;
@@ -38,15 +42,23 @@ function launch(...args) {
   shell('am','force-stop',pkg);
   shell('am','start','-W','-n',activity,...args);
 }
-function finish() {
+async function finish() {
+  // Bringing the panel to the front pauses CaptureActivity and cancels its scan.
+  // A second client might have started one after the last test assertion.
+  const s=await request('state');
+  if(s.capturePause?.active || s.env.capturing)return;
   shell('am','force-stop',pkg);
   shell('am','start','-W','-n',panel+'/.PanelActivity');
 }
-async function idle() {
-  const s=await request('state');
-  assert(!s.env.active && !s.env.capturing && !s.env.draft &&
+function assertIdle(s,{requireMarker=false}={}) {
+  // A pending capture temporarily turns GPS off before it has a ticket.
+  assert(!s.capturePause?.active && !s.env.active && !s.env.capturing && !s.env.draft &&
     Object.values(s.config).every(c=>c.on===false),'请先退出环境、完成采集并关闭所有通道');
+  if(requireMarker)assert(s.mockMarker===true,'本测试需要模拟位置标记已开启，未修改任何设置');
   return s;
+}
+async function idle(options) {
+  return assertIdle(await request('state'),options);
 }
 async function until(read, message, ms=12000) {
   const deadline=Date.now()+ms;
@@ -57,4 +69,4 @@ async function until(read, message, ms=12000) {
   } while(Date.now()<deadline);
   throw Error(message);
 }
-export {pkg, shell, activity, panel, request, assert, wait, launch, finish, idle, until};
+export {pkg, shell, activity, panel, request, assert, wait, launch, finish, idle, assertIdle, until};

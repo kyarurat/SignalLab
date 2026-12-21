@@ -17,21 +17,84 @@ public final class PanelProvider extends ContentProvider {
     static final String DEFAULTS = "{gps:{on:false,lat:31.2304,lon:121.4737,accuracy:10,satelliteLimit:0,fallback:false},"
             + "wifi:{on:false,ssid:'Lab-WiFi',bssid:'02:00:00:00:00:11',rssi:-50},"
             + "ble:{on:false,name:'Lab-BLE',address:'02:00:00:00:00:22',rssi:-60}}";
-    private static final long PAUSE_SETTLE_MS=3000, PAUSE_CLAIM_MS=150000;
+    private static final long PAUSE_SETTLE_MS=3000, PAUSE_TIMEOUT_MS=30000;
     private String pkg;
     private JSONObject config;
     private long revision,lastSeen,lastGrant,confirmed;
     private boolean mockMarker=true;
     private JSONObject pausedGps;
-    private long pauseReadyAt,pauseExpires;
+    private String pauseId;
+    private boolean captureIssued, queryPublicIp;
+    private long pauseReadyAt,captureExpires;
+    private final Handler handler=new Handler(Looper.getMainLooper());
+    private Runnable timeout;
     private String wire;
     private static volatile PanelProvider instance;
+    static JSONObject localDetails(int slot,long revision)throws JSONException{
+        PanelProvider p=instance;
+        if(p==null)return error("信号台正在启动");
+        synchronized(p){
+            if(revision!=p.revision)return error("配置已变更，请刷新后重新查看");
+            return Environments.localDetails(prefs(p.getContext()),slot,p.revision);
+        }
+    }
+    // In-process map actions share the same lock as Web edits and snapshot capture.
+    static JSONObject mapState() throws JSONException {
+        PanelProvider p=instance;
+        if(p==null)throw new IllegalStateException();
+        synchronized(p){
+            JSONObject gps=p.config.getJSONObject("gps");
+            return new JSONObject().put("pkg",p.pkg).put("revision",p.revision)
+                    .put("on",gps.getBoolean("on") && p.pausedGps==null && !p.captureIssued)
+                    .put("lat",gps.getDouble("lat")).put("lon",gps.getDouble("lon"));
+        }
+    }
+
+    static boolean applyMapPoint(String target,long expectedRevision,MapPoint point) throws Exception {
+        PanelProvider p=instance;
+        if(p==null || point==null)return false;
+        synchronized(p){
+            p.maintainCapture(SystemClock.elapsedRealtime());
+            if(!p.pkg.equals(target) || p.revision!=expectedRevision || p.pausedGps!=null ||
+                    p.captureIssued || !p.config.getJSONObject("gps").getBoolean("on"))return false;
+            // Copy the live configuration, including slot and replay flags. Never edit the saved snapshot.
+            JSONObject next=new JSONObject(p.config.toString());
+            JSONObject gps=next.getJSONObject("gps");
+            if(gps.getDouble("lat")==point.lat && gps.getDouble("lon")==point.lon)return true;
+            gps.put("lat",point.lat).put("lon",point.lon);
+            p.save(p.pkg,next);
+            return true;
+        }
+    }
+
     static boolean validTicket(String ticket){return Environments.valid(ticket);}
-    static void finishCapture(String ticket,JSONObject data){
-        if(!Environments.valid(ticket))return;
-        Environments.finish(ticket,data);
+    static boolean requestPublicIp(String ticket){
         PanelProvider provider=instance;
-        if(provider!=null)provider.onCaptureFinished();
+        if(provider==null)return false;
+        synchronized(provider){
+            return provider.queryPublicIp && Environments.valid(ticket);
+        }
+    }
+    static boolean claimCapture(String ticket){
+        PanelProvider provider=instance;
+        if(provider==null)return false;
+        synchronized(provider){
+            if(!Environments.claim(ticket))return false;
+            provider.armTimeout(Environments.ticketDeadline());
+            return true;
+        }
+    }
+    static void abortCapture(String ticket){
+        PanelProvider provider=instance;
+        if(provider!=null)synchronized(provider){
+            if(Environments.abort(ticket))provider.onCaptureFinished();
+        }
+    }
+    static void finishCapture(String ticket,JSONObject data){
+        PanelProvider provider=instance;
+        if(provider!=null)synchronized(provider){
+            if(Environments.finish(ticket,data))provider.onCaptureFinished();
+        }
     }
     private final Map<String,JSONObject> readings = new HashMap<>();
     static SharedPreferences prefs(Context c){ return c.getSharedPreferences("control",0); }
@@ -149,25 +212,29 @@ public final class PanelProvider extends ContentProvider {
     private JSONObject pauseState(long now)throws JSONException{
         if(pausedGps==null)return null;
         boolean acknowledged=!online(now)||confirmed==revision;
-        boolean ready=acknowledged&&now>=pauseReadyAt;
+        boolean ready=pauseId!=null&&acknowledged&&now>=pauseReadyAt;
         long remain=Math.max(0,pauseReadyAt-now);
         String message;
-        if(!acknowledged)message="正在等待目标应用停用位置模拟…";
+        if(pauseId==null)message="正在重试恢复位置模拟…";
+        else if(!acknowledged)message="正在等待目标应用停用位置模拟…";
         else if(!ready)message="位置模拟已停用，等待环境恢复（"+((remain+999)/1000)+" 秒）…";
         else message="环境已恢复，正在开始采集…";
-        return new JSONObject().put("active",true).put("ready",ready).put("acknowledged",acknowledged)
+        return new JSONObject().put("active",true).put("captureId",pauseId)
+            .put("ready",ready).put("acknowledged",acknowledged)
             .put("secondsRemaining",(remain+999)/1000).put("message",message);
     }
 
-    private void beginCapturePause(long now)throws Exception{
+    private void beginCapturePause(String id)throws Exception{
         JSONObject saved=new JSONObject(config.getJSONObject("gps").toString());
         JSONObject next=new JSONObject(config.toString());
         next.put("gps",new JSONObject(saved.toString()).put("on",false));
         pausedGps=saved;
         try{save(pkg,next);}
         catch(Exception failed){pausedGps=null;throw failed;}
+        pauseId=id;
+        long now=SystemClock.elapsedRealtime();
         pauseReadyAt=now+PAUSE_SETTLE_MS;
-        pauseExpires=now+30000;
+        armTimeout(now+PAUSE_TIMEOUT_MS);
     }
 
     private void restoreSimulation()throws Exception{
@@ -178,18 +245,44 @@ public final class PanelProvider extends ContentProvider {
         pausedGps=null;
         try{save(pkg,restored);}
         catch(Exception failed){pausedGps=saved;throw failed;}
-        pauseReadyAt=pauseExpires=0;
+        pauseReadyAt=0;
     }
 
-    private synchronized void onCaptureFinished(){
-        try{restoreSimulation();}
-        catch(Exception failed){pauseExpires=0;} // The next state poll retries the restore.
+    // All ticket transitions and timer callbacks share the provider's call lock.
+    // Handler delays use uptime. Recheck elapsed time after sleep and on sync.
+    private void armTimeout(long expires){
+        if(timeout!=null)handler.removeCallbacks(timeout);
+        captureExpires=expires;
+        timeout=new Runnable(){
+            @Override public void run(){
+                synchronized(PanelProvider.this){
+                    if(timeout!=this)return;
+                    long now=SystemClock.elapsedRealtime();
+                    if(now>=captureExpires)maintainCapture(now);
+                    else handler.postDelayed(this,Math.min(1000L,captureExpires-now));
+                }
+            }
+        };
+        handler.post(timeout);
     }
 
-    /** Restore simulation if a prepared capture was abandoned or its ticket expired. */
-    private void maintainCapture(long now)throws Exception{
-        if(pausedGps==null||Environments.hasTicket()||now<pauseExpires)return;
-        restoreSimulation();
+    private boolean onCaptureFinished(){
+        if(timeout!=null)handler.removeCallbacks(timeout);
+        timeout=null;
+        pauseId=null;
+        captureIssued=false;
+        queryPublicIp=false;
+        try{restoreSimulation();return true;}
+        catch(Exception failed){
+            armTimeout(SystemClock.elapsedRealtime()+1000);
+            return false;
+        }
+    }
+
+    private void maintainCapture(long now){
+        if(timeout==null||now<captureExpires)return;
+        if(Environments.hasTicket())armTimeout(Environments.ticketDeadline());
+        else onCaptureFinished();
     }
 
     private JSONObject admin(JSONObject req) throws Exception{
@@ -199,9 +292,9 @@ public final class PanelProvider extends ContentProvider {
         String ticket=null;
         if("apps".equals(op)) return apps();
         long now=SystemClock.elapsedRealtime();
-        if("state".equals(op)||"capture".equals(op)||"captureCancel".equals(op))maintainCapture(now);
-        if(pausedGps!=null && !("state".equals(op)||"capture".equals(op)||"captureCancel".equals(op)))
-            return error("正在准备采集，请完成或取消当前采集");
+        boolean captureOp="capture".equals(op)||"captureCancel".equals(op)||"captureAbort".equals(op);
+        if((pausedGps!=null||captureIssued) && !("state".equals(op)||captureOp))
+            return error("请先完成或取消当前采集");
         if("select".equals(op)){
             ApplicationInfo app=pm.getApplicationInfo(next,0);
             if(!eligible(app)||pm.getLaunchIntentForPackage(next)==null) return error("请选择普通可启动应用");
@@ -209,6 +302,8 @@ public final class PanelProvider extends ContentProvider {
             else share(getContext(),next);
         } else if(!"state".equals(op)){
             if(!pkg.equals(next)) return error("当前应用已改变，请重新选择");
+            if((captureOp||"discard".equals(op)) && (!(req.opt("revision") instanceof Number)
+                    || req.getDouble("revision")!=revision))return error("采集请求已过期，请刷新后重试");
             if(req.has("revision") && req.getLong("revision")!=revision)
                 return error("另一端已更新设置，请撤销旧草稿后重试");
             if("apply".equals(op)){
@@ -226,26 +321,51 @@ public final class PanelProvider extends ContentProvider {
             }
             else if("launch".equals(op)) return new JSONObject().put("pkg",pkg).put("ok",true);
             else if("capture".equals(op)){
+                if(captureIssued)return error("已有采集正在进行，请查看手机");
+                String id=req.optString("captureId","");
                 if(pausedGps!=null){
+                    if(pauseId==null || !pauseId.equals(id) || !Boolean.TRUE.equals(req.opt("pause")))
+                        return error("采集请求已过期，请刷新后重试");
                     JSONObject pending=pauseState(now);
                     if(pending==null||!pending.optBoolean("ready"))
                         return error("位置模拟正在暂停，请等待环境恢复");
-                    ticket=Environments.begin();
-                    if(ticket==null)return error("已有采集正在进行，请查看手机");
-                    pauseExpires=now+PAUSE_CLAIM_MS;
-                }else if(config.getJSONObject("gps").getBoolean("on")){
-                    if(!req.optBoolean("pause",false))
-                        return error("采集前请确认暂时停用位置模拟");
-                    beginCapturePause(now);
+                    ticket=Environments.begin(id);
                 }else{
-                    ticket=Environments.begin();
-                    if(ticket==null)return error("已有采集正在进行，请查看手机");
+                    if(!Environments.canReplace(req.optString("replaceCaptureId","")))
+                        return error("已有新的采集结果，请检查后再重新采集");
+                    if(!req.has("captureId"))id=UUID.randomUUID().toString();
+                    else if(!id.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"))
+                        return error("采集编号无效");
+                    // Only the original request can opt in. A retry or a late
+                    // Activity launch must never enable a public IP lookup.
+                    if(req.has("publicIp") && !(req.get("publicIp") instanceof Boolean))
+                        return error("公网 IP 选项无效");
+                    if(config.getJSONObject("gps").getBoolean("on")){
+                        if(!Boolean.TRUE.equals(req.opt("pause")))
+                            return error("采集前请确认暂时停用位置模拟");
+                        beginCapturePause(id);
+                    }else ticket=Environments.begin(id);
+                    queryPublicIp=Boolean.TRUE.equals(req.opt("publicIp"));
+                }
+                if(ticket!=null){
+                    captureIssued=true;
+                    armTimeout(Environments.ticketDeadline());
                 }
             }
             else if("captureCancel".equals(op)){
-                if(pausedGps==null)return error("当前没有待取消的采集");
-                if(Environments.hasTicket())return error("采集已经开始，请在手机上取消");
-                restoreSimulation();
+                if(pauseId==null||!pauseId.equals(req.optString("captureId","")))
+                    return error("没有匹配的待取消采集");
+                if(captureIssued)return error("采集已经开始，请在手机上取消");
+                if(!onCaptureFinished())return error("正在重试恢复位置模拟");
+            }
+            else if("captureAbort".equals(op)){
+                if(!Environments.abort(req.optString("ticket","")))return error("启动票据已失效或已使用");
+                if(!onCaptureFinished())return error("正在重试恢复位置模拟");
+            }
+            else if("discard".equals(op)){
+                long time=(long)num(req,"capturedAt",0,Long.MAX_VALUE,true);
+                if(!Environments.discard(req.optString("captureId",""),time))
+                    return error("采集结果已变化，未丢弃任何读数");
             }
             else if("store".equals(op)||"activate".equals(op)||"delete".equals(op)){
                 int slot=(int)num(req,"slot",1,10,true);
@@ -264,7 +384,15 @@ public final class PanelProvider extends ContentProvider {
                     JSONObject record=Environments.read(store,slot);
                     if(record==null)return error("该槽位为空");
                     if("delete".equals(op))save(pkg,current?new JSONObject(DEFAULTS):config,store.edit().remove(key));
-                    else save(pkg,Environments.config(slot,record.getJSONObject("data")));
+                    else {
+                        JSONObject data=record.getJSONObject("data");
+                        JSONObject nextConfig=Environments.config(slot,data);
+                        if(DEMO.equals(pkg)){
+                            JSONObject opts=req.has("replay")?req.getJSONObject("replay"):null;
+                            Environments.setReplay(nextConfig,data,opts);
+                        } else if(req.has("replay"))return error("基站和网络回放仅支持信号探针");
+                        save(pkg,nextConfig);
+                    }
                 }
             }
             else return error("操作不支持");
@@ -288,8 +416,10 @@ public final class PanelProvider extends ContentProvider {
         return new JSONObject().put("pkg",pkg).put("label",label).put("config",config)
             .put("mockMarker",mockMarker)
             .put("capturePause",pendingPause==null?JSONObject.NULL:pendingPause)
+            .put("captureProtocol",2)
             .put("supportsFallback",Build.VERSION.SDK_INT>=31)
-            .put("env",Environments.describe(store,config.optInt("slot"))).put("ticket",ticket)
+            .put("env",Environments.describe(store,config.optInt("slot")).put("replay",Environments.replay(config)))
+            .put("ticket",ticket)
             .put("revision",revision).put("ageMs",lastSeen==0?-1:now-lastSeen)
             .put("online",lastSeen!=0&&now-lastSeen<4000).put("readings",values);
     }
@@ -315,12 +445,18 @@ public final class PanelProvider extends ContentProvider {
         Bundle result=new Bundle();
         long token=Binder.clearCallingIdentity();
         try{
-            if("probeStatus".equals(method)){
+            maintainCapture(SystemClock.elapsedRealtime());
+            if("probeStatus".equals(method)||"probeSnapshot".equals(method)){
                 try {
                     PackageManager pm=getContext().getPackageManager();
                     if(uid==pm.getApplicationInfo(DEMO,0).uid &&
                         pm.checkSignatures(uid,android.os.Process.myUid())==PackageManager.SIGNATURE_MATCH){
                         boolean selected=DEMO.equals(pkg), online=selected&&lastSeen>0&&SystemClock.elapsedRealtime()-lastSeen<4000;
+                        if("probeSnapshot".equals(method)){
+                            if(selected)result.putString("json",
+                                Environments.probeSnapshot(prefs(getContext()),config,revision).toString());
+                            return result;
+                        }
                         JSONObject gps=config.getJSONObject("gps");
                         result.putBoolean("selected",selected);
                         result.putBoolean("enabled",selected&&gps.optBoolean("on"));
