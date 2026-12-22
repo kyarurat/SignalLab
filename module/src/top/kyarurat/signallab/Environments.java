@@ -271,6 +271,12 @@ final class Environments {
         }
         return cfg;
     }
+    // Movement is a playback option. Changing it alone keeps the slot's center.
+    static boolean sameSource(JSONObject a,JSONObject b)throws JSONException{
+        return a.getBoolean("on")==b.getBoolean("on") && a.getDouble("lat")==b.getDouble("lat") &&
+            a.getDouble("lon")==b.getDouble("lon") && a.getDouble("accuracy")==b.getDouble("accuracy") &&
+            a.optBoolean("fallback")==b.optBoolean("fallback") && a.optInt("satelliteLimit")==b.optInt("satelliteLimit");
+    }
     static void retainLists(JSONObject old,JSONObject edited)throws JSONException{
         int active=old.optInt("slot");
         if(active==0)return;
@@ -279,13 +285,13 @@ final class Environments {
                 edited.put("slot",active).put(channel+"List",true);
             }
         }
-        if(old.getJSONObject("gps").getBoolean("on") &&
-            old.getJSONObject("gps").toString().equals(edited.getJSONObject("gps").toString()))edited.put("slot",active);
+        boolean sameGps=sameSource(old.getJSONObject("gps"),edited.getJSONObject("gps"));
+        if(old.getJSONObject("gps").getBoolean("on") && sameGps)edited.put("slot",active);
         if(old.optInt("replayVersion")==REPLAY_VERSION){
             JSONObject flags=replay(old);
             if(!edited.optBoolean("wifiList"))flags.put("wifi",false).put("connection",false);
             if(!edited.optBoolean("bleList"))flags.put("ble",false);
-            if(!old.getJSONObject("gps").toString().equals(edited.getJSONObject("gps").toString()))flags.put("gps",false);
+            if(!sameGps)flags.put("gps",false);
             boolean keep=edited.has("slot") || flags.optBoolean("cells");
             for(String key:ADVANCED)keep|=flags.optBoolean(key);
             if(keep)edited.put("slot",active).put("replayVersion",REPLAY_VERSION).put("replay",flags);

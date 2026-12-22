@@ -35,6 +35,9 @@ async function panel({pkg='example.target',legacy=false,web=false,scope}={}) {
       return this.selectors.get(k);
     }
     querySelectorAll(){return [...ids.values()].filter(e => e.className==='use');}
+    after(...items){this.siblingsAfter=items;}
+    focus(){this.focused=true;}
+    scrollIntoView(){this.scrolled=true;}
     addEventListener(){}
     replaceChildren(...items){this.children=[]; this.append(...items);}
     append(...items){for(const el of items)this.children.push(...(el.fragment ? el.children : [el]));}
@@ -77,12 +80,16 @@ async function panel({pkg='example.target',legacy=false,web=false,scope}={}) {
       env.active=data.slot;
       env.replay=data.replay || {};
     }
+    if(data.op==='apply'){
+      state.revision++;
+      state.config=data.config;
+    }
     return JSON.stringify(state);
   }
-  let poll;
+  let poll,pollDelay;
   const window={addEventListener(){},Signal:web ? undefined : {request}};
-  runInNewContext(script,{window,document,AbortController,clearTimeout(){},
-    setTimeout(fn){if(fn.name==='poll')poll=fn;},
+  runInNewContext(script,{window,document,AbortController,TextEncoder,clearTimeout(){},
+    setTimeout(fn,ms){if(fn.name==='poll'){poll=fn;pollDelay=ms;}},
     fetch:async(_,opts)=>({ok:true,json:async()=>JSON.parse(request(opts.body))})});
   await tick();
   const open=()=>get('env-open').onclick();
@@ -100,7 +107,7 @@ async function panel({pkg='example.target',legacy=false,web=false,scope}={}) {
     await tick();
     return sent.at(-1).replay;
   };
-  return {state,get,poll,open,toggle,apply,sent};
+  return {state,get,poll,open,toggle,apply,sent,pollDelay:()=>pollDelay};
 }
 
 test('every target starts with basic fields only, and read-only fields have no inputs',async()=>{
@@ -322,4 +329,170 @@ test('capture honors GPS on any profile and preserves editPkg through pause hand
   await tick();
   assert.deepEqual(sent.map(req=>[req.op,req.editPkg,req.pause,req.captureId]),
     [['capture',probe,true,undefined],['capture',probe,true,'example-capture']]);
+});
+
+const defaultMotion={mode:'fixed',radius:5,intervalMs:1000,periodMs:10000,focus:2};
+function motionScope(motion) {
+  const scope=profiles();
+  scope.motionVersion=1;
+  scope.config.gps.on=true;
+  if(motion)scope.config.gps.motion=motion;
+  scope.config.wifi={on:false,ssid:'Lab',bssid:'02:00:00:00:00:01',rssi:-60};
+  scope.config.ble={on:false,name:'Example',address:'02:00:00:00:00:02',rssi:-70};
+  scope.motion={mode:motion?.mode||'fixed',meters:0,tick:0,lat:30,lon:0};
+  return scope;
+}
+function input(get,id,value){
+  const el=get(id);
+  assert.equal(el.disabled,false);
+  el.value=value;
+  el.oninput();
+}
+
+test('fixed defaults work with saved coordinates, and older hosts receive no motion fields',async()=>{
+  for(const supported of [true,false]){
+    const scope=motionScope();
+    if(!supported)delete scope.motionVersion;
+    const {get,apply,sent}=await panel({scope});
+    assert.equal(get('gps-motion').hidden,!supported);
+    assert.equal(get('snapshot-motion').hidden,!supported);
+    assert.equal(get('gps-motion-drift').disabled,!supported);
+    assert.equal(get('gps-motion-fixed').getAttribute('aria-pressed'),'true');
+    assert.equal(get('dock').hidden,true);
+    await apply();
+    assert.deepEqual(sent.at(-1).motion,supported ? defaultMotion : undefined);
+    input(get,'gps-lon',120);
+    get('apply').onclick();
+    await tick();
+    assert.deepEqual(sent.at(-1).config.gps.motion,supported ? defaultMotion : undefined);
+  }
+});
+
+test('drift presets, custom radius, timing and concentration round trip for shared and independent edits',async()=>{
+  for(const web of [true,false]){
+    const scope=motionScope();
+    if(!web)Object.assign(scope.profile,{editPkg:probe,mode:'location'});
+    const {state,get,poll,sent}=await panel({web,scope});
+    get('env-close').onclick();
+    get('gps-motion-drift').onclick();
+    assert.equal(get('dock').hidden,false);
+    assert.equal(get('simulation-map').disabled,true);
+    get('gps-motion-radius-3').onclick();
+    assert.equal(get('gps-motion-radius').value,'3');
+    input(get,'gps-motion-slider',100);
+    assert.equal(get('gps-motion-radius').value,'10');
+    input(get,'gps-motion-radius',3.5);
+    input(get,'gps-motion-intervalMs',0.5);
+    input(get,'gps-motion-periodMs',2.032);
+    get('gps-motion-focus').value=0;
+    get('gps-motion-focus').onchange();
+    Object.assign(state.motion,{lat:30.000011,lon:-0.000021,meters:2.456,tick:2});
+    await poll();
+    assert.equal(get('gps-motion-live').hidden,false);
+    assert.equal(get('gps-motion-offset-value').textContent,'偏移 2.46 m');
+    assert.equal(get('gps-motion-output').textContent,'30.0000110, -0.0000210');
+    assert.equal(get('gps-motion-drift').getAttribute('aria-pressed'),'true');
+    assert.equal(get('gps-motion-radius').value,'3.5');
+    get('apply').onclick();
+    await tick();
+    const saved=sent.at(-1);
+    assert.equal(saved.editPkg,web ? '' : probe);
+    assert.deepEqual(saved.config.gps.motion,{mode:'drift',radius:3.5,intervalMs:500,periodMs:2032,focus:0});
+    assert.equal(saved.config.gps.lat,30);
+    assert.equal(saved.config.gps.lon,0);
+    assert.equal(get('dock').hidden,true);
+    assert.equal(get('simulation-map').disabled,false);
+  }
+});
+
+test('motion validation reveals invalid settings, ignores inactive timings and never resends the seed',async()=>{
+  const scope=motionScope({...defaultMotion,mode:'drift',start:5000,seed:77});
+  const {get,sent}=await panel({scope});
+  get('env-close').onclick();
+  for(const [key,value] of [['radius',0.09],['radius',1001],['intervalMs',0.49],
+                           ['intervalMs',60.001],['periodMs',120.1],['periodMs',1.99],['periodMs',2.0001]]){
+    const id='gps-motion-'+key;
+    input(get,id,value);
+    get('apply').onclick();
+    assert.equal(get(id).getAttribute('aria-invalid'),'true');
+    assert.equal(get(id).focused,true);
+    assert(!sent.length);
+    get('cancel').onclick();
+    assert.equal(get('dock').hidden,true);
+  }
+  input(get,'gps-motion-periodMs',0);
+  get('gps-motion-offset').onclick();
+  input(get,'gps-motion-radius',0.1);
+  get('apply').onclick();
+  await tick();
+  assert.deepEqual(sent.at(-1).config.gps.motion,{...defaultMotion,mode:'offset',radius:0.1});
+  get('gps-motion-fixed').onclick();
+  get('apply').onclick();
+  await tick();
+  assert.equal(sent.at(-1).config.gps.motion.mode,'fixed');
+});
+
+test('snapshot binding uses its own pending motion only for a recorded and selected GPS position',async()=>{
+  const scope=motionScope({...defaultMotion,mode:'offset',start:7,seed:77});
+  Object.assign(scope.profile,{editPkg:probe,mode:'location'});
+  const {get,open,poll,toggle,sent,apply}=await panel({scope,web:true});
+  assert.match(get('snapshot-motion-summary').textContent,/随机偏移/);
+  get('replay-motion-drift').onclick();
+  input(get,'replay-motion-radius',1000);
+  input(get,'replay-motion-intervalMs',60);
+  input(get,'replay-motion-periodMs',120);
+  await poll();
+  assert.equal(get('dock').hidden,true);
+  assert.equal(get('gps-motion-radius').value,'5');
+  assert.match(get('snapshot-motion-summary').textContent,/平滑漂移 · 1000 m/);
+  await apply();
+  assert.equal(sent.at(-1).editPkg,probe);
+  assert.deepEqual(sent.at(-1).motion,{...defaultMotion,mode:'drift',radius:1000,intervalMs:60000,periodMs:120000});
+  open();
+  toggle('gps');
+  assert.equal(get('snapshot-motion').hidden,true);
+  await apply();
+  assert.equal(sent.at(-1).motion,undefined);
+  open();
+  toggle('metered');
+  await apply(2);
+  assert.equal(sent.at(-1).motion,undefined);
+  open();
+  get('replay-motion-drift').onclick();
+  input(get,'replay-motion-radius',0);
+  get('slot-use-1').onclick();
+  await tick();
+  assert.equal(sent.length,3);
+  assert.equal(get('snapshot-motion').open,true);
+  assert.equal(get('replay-motion-radius').focused,true);
+  get('env-close').onclick();
+  input(get,'gps-lon',120);
+  get('apply').onclick();
+  await tick();
+  assert.deepEqual(sent.at(-1).config.gps.motion,{...defaultMotion,mode:'offset'});
+});
+
+test('fast polling updates just the output, pauses for capture and protects stale profile drafts',async()=>{
+  const scope=motionScope({...defaultMotion,mode:'drift',intervalMs:500});
+  const {get,state,poll,sent,pollDelay}=await panel({scope});
+  assert(pollDelay()<=500);
+  state.capturePause={active:true};
+  await poll();
+  assert.equal(get('gps-motion-drift').disabled,true);
+  assert.equal(get('gps-motion-live').hidden,true);
+  delete state.capturePause;
+  await poll();
+  assert.equal(get('gps-motion-live').hidden,false);
+  get('env-close').onclick();
+  input(get,'gps-motion-radius',7);
+  state.profile.editPkg=probe;
+  state.profile.mode='location';
+  state.config.gps.motion.radius=42;
+  await poll();
+  assert.equal(get('gps-motion-radius').value,'7');
+  assert.equal(get('gps-motion-radius').disabled,true);
+  get('apply').onclick();
+  assert(!sent.length);
+  get('cancel').onclick();
+  assert.equal(get('gps-motion-radius').value,'42');
 });

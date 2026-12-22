@@ -91,6 +91,178 @@
     show(ch.more.querySelector('span'), open ? '收起参数' : (channelLocked(ch) ? '查看' : '编辑') + ch.action);
   }
 
+  const motionNames = {fixed:'固定位置',offset:'随机偏移',drift:'平滑漂移'};
+  const motionDefaults = {mode:'fixed',radius:5,intervalMs:1000,periodMs:10000,focus:2};
+  const supportsMotion = () => state?.motionVersion === 1;
+  // Only editable parameters belong in a draft. Live samples and the controller's
+  // trajectory state must never be copied into a new profile or saved snapshot.
+  function motionEditor(parent, prefix, snapshot) {
+    const box = make('div','motion-editor');
+    box.id = prefix;
+    box.hidden = true;
+    const title = make('div','motion-title','定位模式');
+    const tabs = make('div','motion-tabs');
+    tabs.setAttribute('role','group');
+    tabs.setAttribute('aria-label',snapshot ? '快照定位模式' : '定位模式');
+    const help = make('p','motion-help');
+    const options = make('div','motion-options');
+    const advanced = make('details','motion-advanced');
+    const times = make('div','motion-times');
+    const focusLabel = make('label','field','中心点聚集程度');
+    const controls = [], fields = [], modes = {}, presets = [];
+    let mode, saved;
+    function control(tag,id,text) {
+      const el = make(tag,'',text);
+      el.id = prefix + '-' + id;
+      el.disabled = true;
+      el.autocomplete = 'off';
+      if (tag === 'button') el.type = 'button';
+      controls.push(el);
+      return el;
+    }
+    function numeric(row,key,caption,min,max,scale) {
+      const label = make('label','field',caption);
+      const input = control('input',key);
+      input.type = 'number';
+      input.inputMode = 'decimal';
+      input.min = min;
+      input.max = max;
+      input.step = scale === 1000 ? '0.001' : 'any';
+      const error = make('span','error');
+      error.id = input.id + '-error';
+      input.setAttribute('aria-describedby',error.id);
+      label.append(input,error);
+      row.append(label);
+      fields.push({key,input,error,min,max,scale});
+      input.oninput = change;
+      return input;
+    }
+    for (const [key,name] of Object.entries(motionNames)) {
+      const button = control('button',key,name);
+      button.onclick = () => { mode = key; change(); };
+      tabs.append(button);
+      modes[key] = button;
+    }
+    const radiusRow = make('div','motion-radius');
+    const radius = numeric(radiusRow,'radius','半径 (m)',0.1,1000,1);
+    const slider = control('input','slider');
+    slider.type = 'range';
+    // Logarithmic travel leaves room for both sub-metre and 1000 m tests.
+    slider.min = -100;
+    slider.max = 300;
+    slider.step = 1;
+    slider.setAttribute('aria-label','调整偏移半径，单位米');
+    slider.oninput = () => {
+      radius.value = Number((10 ** (slider.valueAsNumber / 100)).toPrecision(2));
+      change();
+    };
+    radiusRow.append(slider);
+    const chips = make('div','motion-presets');
+    for (const value of [1,3,5,10]) {
+      const button = control('button','radius-' + value,value + ' m');
+      button.onclick = () => { radius.value = value; change(); };
+      chips.append(button);
+      presets.push([value,button]);
+    }
+    const custom = control('button','custom','自定义');
+    custom.onclick = () => { radius.focus(); radius.select(); };
+    chips.append(custom);
+    numeric(times,'intervalMs','更新间隔 (秒)',0.5,60,1000);
+    numeric(times,'periodMs','目标切换 (秒)',2,120,1000);
+    const focus = control('select','focus');
+    for (const [index,name] of ['均匀','轻度','中等','高度'].entries()) {
+      const option = make('option','',name);
+      option.value = index;
+      focus.append(option);
+    }
+    focus.onchange = change;
+    focusLabel.append(focus);
+    advanced.append(make('summary','','高级设置'),times,focusLabel);
+    options.append(radiusRow,chips,advanced);
+    box.append(title,tabs,help,options);
+    parent.append(box);
+
+    function values(check = false) {
+      const result = {mode};
+      let invalid;
+      for (const {key,input,error,min,max,scale} of fields) {
+        const active = mode === 'drift' || (mode === 'offset' && key === 'radius');
+        const n = input.valueAsNumber;
+        const valid = Number.isFinite(n) && n >= min && n <= max;
+        const message = !active ? '' : !valid ? '请填 ' + min + ' 至 ' + max :
+          scale === 1000 && Math.round(n * scale) / scale !== n ? '最多保留三位小数' : '';
+        if (check) {
+          show(error,message);
+          input.setAttribute('aria-invalid',String(!!message));
+        }
+        if (message && !invalid) invalid = input;
+        result[key] = active ? (scale === 1000 ? Math.round(n * scale) : n) : saved[key];
+      }
+      result.focus = mode === 'fixed' ? saved.focus : Number(focus.value);
+      return {result,invalid};
+    }
+    function paint() {
+      for (const key of Object.keys(modes)) modes[key].setAttribute('aria-pressed',String(key === mode));
+      options.hidden = mode === 'fixed';
+      times.hidden = mode !== 'drift';
+      const center = snapshot ? '快照坐标' : '上方坐标';
+      show(help,mode === 'fixed' ? '始终使用' + center + '。' : mode === 'offset' ?
+        '每次启用时在圆内随机选一个点，随后保持不变。' :
+        '以' + center + '为圆心，在设定范围内平滑移动。');
+      const r = radius.valueAsNumber;
+      for (const [value,button] of presets) button.setAttribute('aria-pressed',String(value === r));
+      const valid = r >= 0.1 && r <= 1000;
+      if (valid) {
+        slider.value = Math.round(Math.log10(r) * 100);
+        slider.setAttribute('aria-valuetext',r + ' 米');
+      }
+      if (snapshot) show($('snapshot-motion-summary'),'快照定位 · ' + motionNames[mode] +
+        (mode === 'fixed' ? '' : valid ? ' · ' + r + ' m' : ' · 请检查半径'));
+      values(true);
+    }
+    function change() {
+      paint();
+      if (!snapshot) updateDraft();
+    }
+    return {
+      reset(config) {
+        saved = {...motionDefaults,...config};
+        mode = saved.mode;
+        for (const {input,key,scale} of fields) input.value = saved[key] / scale;
+        focus.value = saved.focus;
+        paint();
+      },
+      lock(locked) {
+        box.hidden = !supportsMotion();
+        for (const el of controls) el.disabled = locked || box.hidden;
+      },
+      changed() {
+        const {result,invalid} = values();
+        return !!invalid || Object.keys(result).some(key => result[key] !== saved[key]);
+      },
+      read() {
+        const {result,invalid} = values(true);
+        if (!invalid) return result;
+        if (snapshot) parent.open = true;
+        else expand(channels[0],true);
+        if (invalid !== radius) advanced.open = true;
+        invalid.focus();
+        invalid.scrollIntoView({block:'center'});
+        return null;
+      }
+    };
+  }
+  const replayMotion = motionEditor($('snapshot-motion'),'replay-motion',true);
+  function showMotion(ch,pending) {
+    const point = state.motion;
+    ch.live.hidden = !supportsMotion() || !connected || !state.config.gps.on || !point || !!state.capturePause?.active ||
+      !!state.env?.capturing || ![point.lat,point.lon,point.meters].every(Number.isFinite);
+    if (ch.live.hidden) return;
+    show(ch.liveTitle,(pending ? '已保存' : '编辑对象') + ' · ' + motionNames[point.mode]);
+    show(ch.liveOffset,'偏移 ' + point.meters.toFixed(2) + ' m');
+    show(ch.liveCoords,point.lat.toFixed(7) + ', ' + point.lon.toFixed(7));
+  }
+
   function build(ch) {
     const card = $('channel').content.firstElementChild.cloneNode(true);
     const get = selector => card.querySelector(selector);
@@ -104,6 +276,17 @@
     ch.more.setAttribute('aria-controls', ch.editor.id);
     ch.more.onclick = () => expand(ch, ch.editor.hidden);
     if (ch.id === 'gps') {
+      ch.motion = motionEditor(ch.editor,'gps-motion',false);
+      ch.live = make('div','motion-live');
+      ch.live.id = 'gps-motion-live';
+      ch.live.hidden = true;
+      ch.liveTitle = make('span','');
+      ch.liveOffset = make('strong','');
+      ch.liveOffset.id = 'gps-motion-offset-value';
+      ch.liveCoords = make('div','');
+      ch.liveCoords.id = 'gps-motion-output';
+      ch.live.append(ch.liveTitle,ch.liveOffset,ch.liveCoords);
+      get('.comparison').after(ch.live);
       ch.map = make('button','','地图选点');
       ch.map.id = 'simulation-map';
       ch.map.type = 'button';
@@ -206,6 +389,7 @@
     for (const ch of channels) {
       const saved = state.config[ch.id];
       ch.on = !!saved.on;
+      if (ch.motion) ch.motion.reset(saved.motion);
       for (const [key,,rule] of ch.fields) {
         const input = ch.controls[key];
         if (rule === 'boolean') {
@@ -220,7 +404,7 @@
   }
   function changed(ch, config) {
     const saved = config[ch.id];
-    return ch.on !== !!saved.on || ch.fields.some(([key,,rule]) =>
+    return ch.on !== !!saved.on || (supportsMotion() && ch.motion?.changed()) || ch.fields.some(([key,,rule]) =>
       rule === 'boolean' ? ch.controls[key].getAttribute('aria-checked') !== String(saved[key] === true)
         : ch.controls[key].value !== String(saved[key] ?? (key === 'satelliteLimit' ? 0 : '')));
   }
@@ -245,6 +429,7 @@
       mode.classList.toggle('pending', pending);
       show(mode, pending ? (ch.on ? '待修改' : '待保存 · 关') : ch.on ? '已开启' : '原值');
       if (ch.id === 'gps') {
+        showMotion(ch,pending);
         ch.map.disabled = disabled || !state.config.gps.on || unavailable() || !!editingBase;
         show(ch.map, pending ? '应用更改后选点' : '地图选点');
         const enabled = ch.controls.fallback.getAttribute('aria-checked') === 'true';
@@ -256,6 +441,7 @@
       }
       ch.toggle.setAttribute('aria-checked', String(ch.on));
       ch.toggle.disabled = disabled || channelLocked(ch) || !!conflict;
+      if (ch.motion) ch.motion.lock(ch.toggle.disabled);
       for (const input of Object.values(ch.controls)) input.disabled = ch.toggle.disabled;
       if (ch.id === 'gps' && state.supportsFallback === false) {
         ch.controls.fallback.disabled = true;
@@ -376,7 +562,9 @@
     // Live polling must not overwrite the pending choices. A new target or a
     // different active snapshot must not inherit a previous advanced opt-in.
     if (!state || scopeChanged || editorChanged || (targetChanged && !observerChanged) || data.env?.replayVersion !== state.env?.replayVersion ||
-        data.env?.active !== state.env?.active || (data.env?.active && data.revision !== state.revision && !observerChanged)) resetReplay();
+        data.env?.active !== state.env?.active || (data.env?.active && data.revision !== state.revision && !observerChanged) ||
+        data.motionVersion !== state.motionVersion ||
+        JSON.stringify(data.config.gps.motion) !== JSON.stringify(state.config.gps.motion)) resetReplay(data);
     state = data;
     connected = true;
     if (update) resetFields();
@@ -414,6 +602,7 @@
     if (busy || pulling || (document.hidden && !window.Signal)) return schedule(2000);
     pulling = true;
     const current = generation;
+    const started = Date.now();
     try {
       const data = await request({op:'state'});
       if (current === generation) render(data,false);
@@ -431,7 +620,9 @@
       updateDraft();
     } finally {
       pulling = false;
-      schedule(connected ? 1200 : 2400);
+      const drift = connected && !document.hidden && state?.motion?.mode === 'drift';
+      const interval = Math.max(500,Math.min(1200,state?.config.gps.motion?.intervalMs || 1000));
+      schedule(!connected ? 2400 : drift ? Math.max(200,interval - (Date.now() - started)) : 1200);
     }
   }
   async function command(payload) {
@@ -501,11 +692,15 @@
         continue;
       }
       config[ch.id] = {on:ch.on};
+      if (ch.motion && supportsMotion()) {
+        config.gps.motion = ch.motion.read();
+        if (!config.gps.motion) return;
+      }
       for (const field of ch.fields) {
         config[ch.id][field[0]] = validate(ch,field);
       }
     }
-    const invalid = document.querySelector('input[aria-invalid=true]');
+    const invalid = document.querySelector('#channels input[aria-invalid=true]');
     if (invalid) {
       expand(channels.find(ch => ch.card.contains(invalid)), true);
       invalid.focus();
@@ -571,7 +766,9 @@
   const replayNames = keys => keys.map(k => replayFields[k]).join('、');
   const recorded = (slot,key) => !!slot[({operator:'hasOperator',transport:'hasTransport',
     metered:'hasMetered',ip:'hasIp'})[key] || key];
-  function resetReplay() {
+  function resetReplay(data = state) {
+    replayMotion.reset(data.config.gps.motion);
+    $('snapshot-motion').open = false;
     for (const key of replayKeys) {
       const option = $('replay-' + key);
       option.checked = option.defaultChecked;
@@ -824,6 +1021,10 @@
     if (op === 'activate' && groupedReplay()) {
       payload.replay = {version:2};
       for (const key of replayKeys) payload.replay[key] = $('replay-' + key).checked;
+      if (supportsMotion() && payload.replay.gps && detailItem(fields.slot)?.gps) {
+        payload.motion = replayMotion.read();
+        if (!payload.motion) return;
+      }
     } else if (op === 'activate' && state.env.replay && state.pkg === 'top.kyarurat.signalprobe') {
       // An older controller would enable network replay by default on the probe.
       payload.replay = {cells:false,transport:false,ip:false};
@@ -992,6 +1193,8 @@
     $('replay-active').hidden = !slot || !groupedReplay();
     show($('replay-active'),$('replay-active').hidden ? '' : activeSummary(slot));
     for (const key of replayKeys) $('replay-' + key).disabled = locked || !groupedReplay();
+    $('snapshot-motion').hidden = !supportsMotion() || !groupedReplay() || !$('replay-gps').checked || !env.slots.some(row => row.gps);
+    replayMotion.lock(locked || $('snapshot-motion').hidden);
     $('env-cancel-capture').hidden = !ownPause;
     $('env-cancel-capture').disabled = busy || !connected || !!editingBase;
     show($('capture-text'),state.captureProtocol !== 2 ? '请先升级手机端信号台' :

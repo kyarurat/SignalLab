@@ -79,7 +79,7 @@ try {
     $pages = 'PanelActivity','CaptureActivity','PermissionsActivity','LocationSettingsActivity','SimulationMapActivity'
     $required = @('com/amap/api/location/AMapLocationClient','com/amap/api/location/APSService',
                   'com/amap/api/maps/MapView','com/amap/api/maps/AMap')
-    foreach ($name in $pages + 'Hooks' + 'AmapSettings' + 'ScopeSource') { $required += "top/kyarurat/signallab/$name" }
+    foreach ($name in $pages + 'Hooks' + 'AmapSettings' + 'ScopeSource' + 'MotionModel') { $required += "top/kyarurat/signallab/$name" }
     if ($Legacy) {
         $required += 'top/kyarurat/signallab/LegacyEntry'
         if ($classes.Contains('Ltop/kyarurat/signallab/ModernEntry;') -or

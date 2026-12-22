@@ -30,6 +30,15 @@ final class Hooks {
     static final class Frame {
         final long revision;
         final int permissions;
+        final MotionModel motion;
+        private final ArrayDeque<Sample> samples=new ArrayDeque<>();
+        private static final class Sample extends WeakReference<Location> {
+            final long stamp;
+            final MotionModel.Fix fix;
+            Sample(Location source,long stamp,MotionModel.Fix fix){
+                super(source);this.stamp=stamp;this.fix=fix;
+            }
+        }
         final RadioReadings radio;
         volatile long until;
         final String[] raw=new String[TITLES.length], out=new String[TITLES.length];
@@ -48,6 +57,7 @@ final class Hooks {
             revision=rev;
             permissions=mask;
             JSONObject c=new JSONObject(data),g=c.getJSONObject("gps"),w=c.getJSONObject("wifi"),b=c.getJSONObject("ble");
+            motion=g.getBoolean("on")?MotionModel.from(g):null;
             if(g.getBoolean("on")){
                 overrides[0]=g.getDouble("lat"); overrides[1]=g.getDouble("lon");
                 overrides[2]=(float)g.getDouble("accuracy");
@@ -71,6 +81,21 @@ final class Hooks {
                 overrides[8]=b.getString("name"); overrides[9]=b.getString("address"); overrides[10]=b.getInt("rssi");
             }
         }
+        // Location has mutable value-based equality. Use identity plus the fix
+        // timestamp so reading latitude and longitude across a tick stays atomic.
+        synchronized MotionModel.Fix read(Location location){
+            long stamp=location.getElapsedRealtimeNanos();
+            for(Iterator<Sample> it=samples.iterator();it.hasNext();){
+                Sample s=it.next();
+                Location held=s.get();
+                if(held==null || (held==location && stamp!=s.stamp))it.remove();
+                else if(held==location)return s.fix;
+            }
+            MotionModel.Fix fix=motion.sample(SystemClock.elapsedRealtime());
+            if(samples.size()>=128)samples.removeFirst();
+            samples.addLast(new Sample(location,stamp,fix));
+            return fix;
+        }
         synchronized void note(int i,Object before,Object after){
             if(i<3 && syntheticSource!=null){
                 syntheticSource=null;
@@ -81,12 +106,12 @@ final class Hooks {
             out[i]=clip(after);
             dirty[i/4]=true;
         }
-        synchronized void synthetic(String provider,String route){
+        synchronized void synthetic(String provider,String route,MotionModel.Fix fix){
             syntheticSource=provider.toUpperCase(Locale.ROOT)+" · "+route;
             long now=SystemClock.elapsedRealtime();
             for(int i=0;i<3;i++){
                 raw[i]="—";
-                out[i]=clip(overrides[i]);
+                out[i]=i==0?clip(fix.lat):i==1?clip(fix.lon):clip(overrides[i]);
                 times[i]=now;
             }
             dirty[0]=true;
@@ -195,6 +220,10 @@ final class Hooks {
                     if(!("gps".equals(provider)||"network".equals(provider)||"fused".equals(provider)||"passive".equals(provider)))return;
                 }
                 Object before=p.getResult(), override=f.overrides[field];
+                if(field<2 && f.motion!=null && !"fixed".equals(f.motion.mode)){
+                    MotionModel.Fix fix=f.read((Location)p.thisObject);
+                    override=field==0?fix.lat:fix.lon;
+                }
                 if(field>=8 && f.bleList)override=f.replay.bleValue(field,p.thisObject,before);
                 if(f.wifiList&&!f.hasConnection&&p.thisObject instanceof WifiInfo)override=null;
                 if(field==3&&f.limit>0)override=Math.min(f.limit,(Integer)before);

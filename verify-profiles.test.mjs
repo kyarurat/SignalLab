@@ -1,7 +1,7 @@
 // In-memory profile tests. No ADB, HTTP, external network or Android SDK required.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {verifyProfiles} from './verify-profiles.mjs';
+import {verifyProfiles,checkMotion} from './verify-profiles.mjs';
 
 const a='top.kyarurat.signalprobe',b=a+'.peer',other='example.other';
 const shared={gps:{on:false,lat:0,lon:0},wifi:{on:true,ssid:'private-network'},ble:{on:false}};
@@ -13,7 +13,7 @@ function fixture({editor=other,custom=false,intercept=()=>{},change=()=>{},refus
   const bindings=new Map([[other,{mode:'location',slot:0,config:{...shared,gps:{on:true,lat:11,lon:22}}}]]);
   if(custom)bindings.set(b,{mode:'snapshot',slot:4,config:shared});
   const actions=[],reports=[];
-  let actual,selftest;
+  let actual,selftest,motion;
   const mode=pkg=>bindings.get(pkg)?.mode??(pkg?'follow':'shared');
   const effectiveSlot=pkg=>bindings.get(pkg)?.slot || data.profile.sharedSlot;
   function state(){
@@ -23,7 +23,10 @@ function fixture({editor=other,custom=false,intercept=()=>{},change=()=>{},refus
     s.profile.bindings=[...bindings].map(([pkg,v])=>({pkg,mode:v.mode,slot:v.slot}));
     s.profile.anyGps=true;
     s.config=structuredClone(bindings.get(pkg)?.config??shared);
+    s.motionVersion=1;
+    if(s.config.gps.on)s.motion={mode:s.config.gps.motion?.mode??'fixed',meters:0};
     s.env.active=effectiveSlot(pkg);
+    s.env.replay={gps:mode(pkg)==='snapshot' && s.config.gps.on};
     change(s,actions);
     return s;
   }
@@ -50,8 +53,9 @@ function fixture({editor=other,custom=false,intercept=()=>{},change=()=>{},refus
             bindings.set(editPkg,{mode:'location',slot:0,config});
             break;
           case 'activate':
-            assert.deepEqual(replay,{version:2});
-            bindings.set(editPkg,{mode:'snapshot',slot,config:{...shared,gps:{on:slot!==4,lat:slot,lon:slot*2,accuracy:6.02}}});
+            assert.deepEqual(replay,payload.motion?{version:2,gps:true,connection:false,wifi:false,ble:false,cells:false}:{version:2});
+            bindings.set(editPkg,{mode:'snapshot',slot,config:{...shared,gps:{on:slot!==4,lat:slot,lon:slot*2,
+              accuracy:6.02,motion:payload.motion}}});
             break;
           case 'follow':
             assert(bindings.delete(editPkg));
@@ -62,7 +66,7 @@ function fixture({editor=other,custom=false,intercept=()=>{},change=()=>{},refus
       }
       return state();
     },
-    launch(pkg,fixed){assert([a,b].includes(pkg));actual=pkg;selftest=fixed;},
+    launch(pkg,fixed,m=false){assert([a,b].includes(pkg));actual=pkg;selftest=fixed;motion=m;},
     dump(pkg){
       assert.equal(pkg,actual);
       const entry=bindings.get(pkg);
@@ -79,6 +83,13 @@ function fixture({editor=other,custom=false,intercept=()=>{},change=()=>{},refus
         const gps=entry.config.gps;
         rows.GPS={lat:gps.lat.toFixed(6),lon:gps.lon.toFixed(6),accuracy:gps.accuracy.toFixed(1)};
       }
+      if(motion){
+        const mode=entry.config.gps.motion?.mode??'fixed',moving=mode==='drift';
+        rows.MOTION={running:true,confirmed:true,source:selftest?'selftest':'gps',revision:data.revision,
+          mode,ageMs:50,count:10,durationMs:4550,outside:0,max:mode==='fixed'?0:2,
+          matched:selftest?9:0,comparisonCount:selftest?9:0,step:moving?1:0,changes:moving?7:0,
+          distance:mode==='fixed'?0:1,lat:11,lon:22,syntheticCount:0};
+      }
       intercept({pkg,rows,data,bindings});
       return Object.entries(rows).map(([tag,v])=>'PROBE_'+tag+' '+Object.entries(v)
         .map(([key,value])=>key+'='+value).join(' ')).join('\n');
@@ -92,6 +103,31 @@ function restored(f,initial){
   assert(!/private-|example\.other|\d+\.\d+/.test(f.reports.join('\n')));
 }
 
+test('motion, GPS listener, snapshot, and the last offset after the other probe follows again',async()=>{
+  const f=fixture(),initial=f.state();
+  await f.run(['--motion-gps','--motion-slot=2']);
+  assert.equal(f.reports.filter(x=>x.includes('offset')).length,3);
+  assert.equal(f.reports.filter(x=>x.includes('GPS 回调')).length,1);
+  assert.deepEqual(f.state(),{...initial,revision:f.state().revision});
+});
+test('motion rejects missing or stale callbacks, inconsistent samples, stuck drift, a changed offset and outliers',async()=>{
+  assert.equal(checkMotion('',{revision:1},'drift',5),false);
+  for(const mutate of [
+    r=>{r.revision--;},r=>{r.ageMs=8000;}, r=>{r.outside++;},r=>{r.matched--;},r=>{r.max=5.1;},
+    r=>{if(r.mode==='drift')r.changes=0;},r=>{if(r.mode==='offset')r.step=1;},
+    r=>{if(r.source==='gps')r.count=0;}
+  ]){
+    const f=fixture({intercept:({rows})=>{if(rows.MOTION)mutate(rows.MOTION);}}),initial=f.state();
+    await assert.rejects(f.run(['--motion-gps']));
+    assert.deepEqual(f.state(),{...initial,revision:f.state().revision});
+  }
+});
+test('motion with an empty GPS slot or older provider exits before any writes',async()=>{
+  for(const [f,args] of [[fixture(),['--motion-slot=4']],[fixture({change:s=>delete s.motionVersion}),['--motion']]]){
+    await assert.rejects(f.run(args));
+    assert.deepEqual(f.actions,[]);
+  }
+});
 test('two independent GPS readings and two existing slots, preserving shared and unrelated bindings',async()=>{
   const f=fixture(),initial=f.state();
   await f.run(['--slots=2,4']);

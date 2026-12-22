@@ -1,5 +1,5 @@
 // Two same-signer test probes. Never write shared settings, slots, marker policy or scope.
-// Usage: node verify-profiles.mjs [--slots=1,2]. No network check or real-world capture.
+// Usage: node verify-profiles.mjs [--slots=1,2] [--motion] [--motion-gps] [--motion-slot=1].
 import {execFileSync} from 'node:child_process';
 import assert from 'node:assert/strict';
 import {pathToFileURL} from 'node:url';
@@ -50,12 +50,12 @@ function phone() {
       checked=proof;
       return data;
     },
-    launch(pkg,fixed) {
+    launch(pkg,fixed,motion=false) {
       assert(probes.includes(pkg));
       // The network page provides the per-package acknowledgement without initiating traffic.
       // A cold start avoids mixing old self-test samples with a new selection.
       shell('am','force-stop',pkg);
-      const out=shell('am','start','-W','-n',component(pkg),'--ez','networkcheck','true','--ez','selftest',String(fixed));
+      const out=shell('am','start','-W','-n',component(pkg),'--ez',motion?'motioncheck':'networkcheck','true','--ez','selftest',String(fixed));
       assert(!/Error:|Exception occurred|Permission Denial|SecurityException/i.test(out),'无法启动测试探针');
     },
     dump(pkg) {
@@ -116,8 +116,33 @@ function matches(dump,s,expected,fixed) {
   return true;
 }
 
+// Only report aggregate metrics. In particular, no raw coordinates or dumps in assertions.
+export function checkMotion(dump,s,mode,radius,live=false) {
+  const row=dump.split(/\r?\n/).map(line=>line.trim()).find(line=>line.startsWith('PROBE_MOTION '));
+  if(!row)return false;
+  const f=Object.fromEntries(row.split(/\s+/).slice(1).map(x=>x.split('=')));
+  if(f.confirmed!=='true'||f.running!=='true'||f.source!==(live?'gps':'selftest') ||
+    f.revision!==String(s.revision)||f.mode!==mode || !(+f.ageMs>=0 && +f.ageMs<4000))return false;
+  if(!(+f.count>=(live?4:8) && +f.durationMs>=3500))return false;
+  assert(+f.outside===0 && +f.max>=0 && +f.max<=radius+.000002,'有定位样本超出半径');
+  assert(+f.comparisonCount===+f.matched && (live || +f.matched>=5),'探针与信号台同一时段的坐标不一致');
+  if(mode==='drift') {
+    if(!(+f.changes>=3))return false;
+    if(!live)assert(+f.step>0 && +f.step<=radius*2+.00001,'相邻位移超过直径');
+  } else {
+    assert(+f.changes===0 && +f.step===0,'固定或随机偏移位置发生跳动');
+    if(mode==='offset')assert(+f.distance>0,'未得到随机偏移');
+  }
+  if(live && s.mockMarker && !(+f.syntheticCount>0))return false;
+  return f;
+}
+
 export async function verifyProfiles(device=phone(),args=process.argv.slice(2),report=console.log) {
-  const slots=parseSlots(args);
+  const live=args.includes('--motion-gps');
+  const slotArg=args.find(v=>/^--motion-slot=([1-9]|10)$/.test(v));
+  const motionSlot=slotArg?Number(slotArg.split('=')[1]):0;
+  const motion=live || !!motionSlot || args.includes('--motion');
+  const slots=parseSlots(args.filter(v=>v!=='--motion' && v!=='--motion-gps' && v!==slotArg));
   const send=(op,extra={})=>device.request({...extra,op,profilesOnly:true});
   // A cold provider can be reachable before LSPosed has delivered its scope service.
   const base=await device.until(async()=>{
@@ -125,6 +150,8 @@ export async function verifyProfiles(device=phone(),args=process.argv.slice(2),r
     return state.scopeMode && state.scopeError ? false : state;
   },'信号台未收到 LSPosed 作用域，请确认已启用现代版模块',45000);
   checkReady(base);
+  if(motion)assert(base.motionVersion===1,'请更新信号台，当前版本尚不支持位置漂移');
+  if(motionSlot)assert(base.env.slots.some(x=>x.slot===motionSlot && x.gps),'请选择已保存定位的快照');
   assert(!base.profile.bindings.some(x=>probes.includes(x.pkg)),'两个探针都需要跟随共享设置，不会覆盖已有定制');
   if(slots)assert(slots.every(slot=>base.env.slots.some(x=>x.slot===slot)),'指定的两个槽位都必须已保存快照');
   const original=base.profile.editPkg;
@@ -177,7 +204,7 @@ export async function verifyProfiles(device=phone(),args=process.argv.slice(2),r
     const bindings=next.profile.bindings.filter(x=>x.pkg===pkg);
     assert(next.profile.mode===expected.mode && next.env.active===expected.slot &&
       (op==='follow' ? !bindings.length : bindings.length===1 && bindings[0].mode===expected.mode &&
-        bindings[0].slot===(op==='apply'?0:expected.slot)),conflict);
+        bindings[0].slot===(expected.mode==='location'?0:expected.slot)),conflict);
     current=next;
     if(op==='follow'){
       owned.delete(pkg);
@@ -192,6 +219,40 @@ export async function verifyProfiles(device=phone(),args=process.argv.slice(2),r
     }
   }
   const follow=pkg=>write(pkg,'follow',{},following);
+  async function measure(pkg,mode,radius,liveGps=false){
+    const s=await unchanged();
+    device.launch(pkg,!liveGps,true);
+    const f=await device.until(()=>checkMotion(device.dump(pkg),s,mode,radius,liveGps),
+      '定位采样未通过，请检查探针版本、前台状态、系统定位和权限',45000);
+    await unchanged();
+    report('PASS  '+(liveGps?'GPS 回调':'Android 定位自检')+' '+mode+'，样本 '+Number(f.count)+
+      '，变化 '+Number(f.changes)+'，最大偏移 '+Number(f.max).toFixed(3)+' 米，越界 0'+
+      (liveGps?'，带信号台标记 '+Number(f.syntheticCount):'，同一时段吻合 '+Number(f.matched)+'/'+Number(f.comparisonCount)));
+    return f;
+  }
+  async function exerciseMotion(){
+    const drift={mode:'drift',radius:5,intervalMs:500,periodMs:5000,focus:2};
+    const offset={...drift,mode:'offset',radius:3};
+    await measure(primary,'fixed',0);
+    for(const [pkg,m] of [[primary,drift],[peer,offset]]){
+      await edit(pkg);
+      const gps={...current.config.gps,motion:m,fallback:true};
+      await write(pkg,'apply',{config:{...current.config,gps}},{mode:'location',slot:base.profile.sharedSlot,gps});
+      assert(current.motion?.mode===m.mode && current.motion.meters<=m.radius,'面板输出与设置不符');
+    }
+    const one=await measure(peer,'offset',3);
+    await measure(primary,'drift',5);
+    if(live)await measure(primary,'drift',5,true);
+    const two=await measure(peer,'offset',3);
+    assert(one.lat && one.lon && one.lat===two.lat && one.lon===two.lon,'探针重启后随机偏移发生变化');
+    if(motionSlot){
+      const replay={version:2,gps:true,connection:false,wifi:false,ble:false,cells:false};
+      await write(primary,'activate',{slot:motionSlot,replay,motion:drift},{mode:'snapshot',slot:motionSlot});
+      assert(current.motion?.mode==='drift' && current.env.replay.gps,'快照未使用漂移模式');
+      await measure(primary,'drift',5);
+      report('PASS  快照作为圆心，原始快照保持不变');
+    }
+  }
   async function observe(pkg) {
     const s=await unchanged();
     const expected=owned.get(pkg)??following;
@@ -212,11 +273,13 @@ export async function verifyProfiles(device=phone(),args=process.argv.slice(2),r
       await edit(pkg);
       const gps={...current.config.gps,on:true,lat:i?30.2741:39.9042,lon:i?120.1551:116.4074,
         accuracy:i?6:4,fallback:false,satelliteLimit:0};
+      delete gps.motion;
       await write(pkg,'apply',{config:{...current.config,gps}},{mode:'location',slot:base.profile.sharedSlot,gps});
     }
     await observe(primary);
     await observe(peer);
     report('PASS  两个探针从固定 Android 定位样本读回各自的独立坐标');
+    if(motion)await exerciseMotion();
     if(slots) {
       for(const [i,pkg] of probes.entries()){
         const slot=slots[i];
@@ -228,7 +291,8 @@ export async function verifyProfiles(device=phone(),args=process.argv.slice(2),r
     }
     await follow(primary);
     await observe(primary);
-    await observe(peer);
+    if(motion && !slots)await measure(peer,'offset',3);
+    else await observe(peer);
     await follow(peer);
     await observe(peer);
     report('PASS  第一个探针跟随共享设置时，第二个探针保留独立配置');

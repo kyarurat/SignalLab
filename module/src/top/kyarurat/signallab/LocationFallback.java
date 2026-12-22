@@ -87,11 +87,13 @@ final class LocationFallback {
     }
     private static Location fix(Hooks.Frame frame,String provider,String route){
         Location loc=new Location(provider);
-        loc.setLatitude((Double)frame.overrides[0]);
-        loc.setLongitude((Double)frame.overrides[1]);
+        long stamp=SystemClock.elapsedRealtimeNanos();
+        MotionModel.Fix point=frame.motion.sample(stamp/1000000L);
+        loc.setLatitude(point.lat);
+        loc.setLongitude(point.lon);
         loc.setAccuracy((Float)frame.overrides[2]);
         loc.setTime(System.currentTimeMillis());
-        loc.setElapsedRealtimeNanos(SystemClock.elapsedRealtimeNanos());
+        loc.setElapsedRealtimeNanos(stamp);
         loc.setMock(frame.mockMarker);
         if(frame.mockMarker){
             Bundle flags=new Bundle();
@@ -99,7 +101,7 @@ final class LocationFallback {
             loc.setExtras(flags);
         } else loc.setExtras(null);
         remember(loc);
-        frame.synthetic(provider,route);
+        frame.synthetic(provider,route,point);
         return loc;
     }
 
@@ -217,7 +219,8 @@ final class LocationFallback {
             if(!live || left<=0 || now<nextAt || now>=expires || f==null || interval==Long.MAX_VALUE)return false;
             if(delivered && distance>0){
                 float[] delta=new float[1];
-                Location.distanceBetween(lastLat,lastLon,(Double)f.overrides[0],(Double)f.overrides[1],delta);
+                MotionModel.Fix point=f.motion.sample(now);
+                Location.distanceBetween(lastLat,lastLon,point.lat,point.lon,delta);
                 if(delta[0]<distance)return false;
             }
             return true;
@@ -244,8 +247,9 @@ final class LocationFallback {
                 if(!due(now,f)||!permitted(manager,provider))return;
                 loc=fix(f,provider,"监听");
                 nextAt=interval>=Long.MAX_VALUE-now?Long.MAX_VALUE:now+interval;
-                lastLat=(Double)f.overrides[0];
-                lastLon=(Double)f.overrides[1];
+                MotionModel.Fix point=f.motion.sample(loc.getElapsedRealtimeNanos()/1000000L);
+                lastLat=point.lat;
+                lastLon=point.lon;
                 delivered=true;
                 done=--left==0;
                 if(done)live=false;

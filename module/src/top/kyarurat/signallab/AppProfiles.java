@@ -57,9 +57,21 @@ final class AppProfiles {
         if(name.isEmpty())throw new JSONException("missing profile");
         AppProfiles changed=copy();
         JSONObject snapshot=changed.bound(name);
-        if(snapshot!=null)gps(snapshot,value);
+        if(snapshot!=null){
+            if(Environments.sameSource(snapshot.getJSONObject("gps"),value))snapshot.put("gps",cloneJson(value));
+            else gps(snapshot,value);
+        }
         else changed.entries.put(name,new JSONObject().put("gps",cloneJson(value)));
         return changed;
+    }
+    AppProfiles shiftMotion(long delta,boolean reboot)throws JSONException{
+        AppProfiles next=copy();
+        for(String name:next.names()){
+            JSONObject active=next.bound(name);
+            if(active==null)active=next.entries.getJSONObject(name);
+            MotionModel.shift(active.getJSONObject("gps"),delta,reboot);
+        }
+        return next;
     }
     AppProfiles bind(String name,JSONObject slotConfig)throws JSONException{
         if(name.isEmpty() || slotConfig.optInt("slot")<1 || slotConfig.optInt("slot")>10)

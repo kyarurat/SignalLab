@@ -157,6 +157,39 @@ header { height:72px; gap:9px }
 input { scroll-margin:75px 0 135px }
 .field input[aria-invalid=true] { border-color:#c55039; outline-color:#c55039 }
 .error { color:#b03e2a; margin-top:4px; display:block; font-size:12px }
+.motion-live {
+ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:baseline; gap:4px 8px;
+ margin-top:9px; padding:10px 12px; border-radius:12px; background:#e8f7f2; color:var(--accent);
+ font-size:12px; font-variant-numeric:tabular-nums;
+}
+.motion-live strong { font-size:13px }
+#gps-motion-output { flex-basis:100%; color:var(--ink); line-height:1.5; font-size:14px; overflow-wrap:anywhere }
+.motion-editor { font-size:13px; margin-top:12px }
+.motion-title { margin-bottom:7px; font-weight:600 }
+.motion-tabs,.motion-presets { display:grid; gap:4px; grid-template-columns:repeat(3,minmax(0,1fr)) }
+.motion-tabs { padding:3px; background:#edf3f2; border-radius:12px }
+.motion-tabs button,.motion-presets button { font-size:13px; padding:3px 0; border-radius:9px; overflow-wrap:anywhere }
+.motion-tabs button[aria-pressed=true] { background:var(--accent); color:white }
+.motion-help { font-size:12px; line-height:1.65; margin-top:7px; color:var(--muted) }
+.motion-radius { display:flex; align-items:flex-start; gap:14px; margin-top:10px }
+.motion-radius label { flex:0 0 min(38%,110px) }
+.motion-radius input[type=range] { accent-color:var(--accent); flex:1; margin:25px 0 0; height:44px; cursor:pointer }
+.motion-presets { grid-template-columns:repeat(5,minmax(0,1fr)); margin:4px 0 6px }
+.motion-presets button { color:var(--accent); font-size:12px; border:1px solid var(--line); font-weight:500 }
+.motion-presets button[aria-pressed=true] { background:#e2f3ee; border-color:var(--accent); font-weight:600 }
+.motion-advanced { border-top:1px solid var(--line) }
+.motion-advanced summary,#snapshot-motion summary { color:var(--accent); min-height:44px; padding:12px 0; font-size:13px; font-weight:600 }
+.motion-advanced .field { display:block }
+.motion-times { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; margin-bottom:8px }
+.motion-times .field { grid-column:auto }
+.motion-advanced select {
+ display:block; width:100%; min-height:44px; border:1px solid #cddad8; border-radius:10px;
+ background:white; color:var(--ink); font:inherit; font-size:15px; margin-top:6px; padding:6px 8px;
+}
+#snapshot-motion { margin-top:7px; border-top:1px solid var(--line) }
+#snapshot-motion .env-tip { margin-top:0 }
+#snapshot-motion .motion-editor { margin:8px 0 }
+#snapshot-motion .motion-tabs { background:white }
 .note { padding:16px 2px }
 #dock { position:fixed; bottom:0; left:0; right:0; background:white; z-index:4; padding:10px 0 calc(10px + var(--bottom)); border-top:1px solid var(--line); box-shadow:0 -6px 26px #163a3810 }
 #dock .wrap { gap:5px }

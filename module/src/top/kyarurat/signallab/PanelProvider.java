@@ -34,7 +34,8 @@ public final class PanelProvider extends ContentProvider {
     private JSONObject pausedGps;
     private String pauseId;
     private boolean captureIssued, queryPublicIp;
-    private long pauseReadyAt,captureExpires;
+    private long pauseReadyAt,captureExpires,pauseStarted;
+    private int boot;
     private final Handler handler=new Handler(Looper.getMainLooper());
     private Runnable timeout;
     private final Map<String,String> wires=new HashMap<>();
@@ -55,7 +56,8 @@ public final class PanelProvider extends ContentProvider {
             JSONObject gps=p.effective(p.editor).getJSONObject("gps");
             return new JSONObject().put("pkg",p.mapTarget()).put("revision",p.revision)
                     .put("on",gps.getBoolean("on") && p.pausedGps==null && !p.captureIssued)
-                    .put("lat",gps.getDouble("lat")).put("lon",gps.getDouble("lon"));
+                    .put("lat",gps.getDouble("lat")).put("lon",gps.getDouble("lon"))
+                    .put("motion",gps.optJSONObject("motion"));
         }
     }
 
@@ -72,6 +74,7 @@ public final class PanelProvider extends ContentProvider {
             JSONObject gps=next.getJSONObject("gps");
             if(gps.getDouble("lat")==point.lat && gps.getDouble("lon")==point.lon)return true;
             gps.put("lat",point.lat).put("lon",point.lon);
+            MotionModel.configure(gps,gps.optJSONObject("motion"),null,SystemClock.elapsedRealtime());
             if(next.has("replay"))next.getJSONObject("replay").put("gps",false);
             if(p.editor.isEmpty())p.save(p.pkg,next);
             else p.saveProfiles(p.profiles.applyGps(p.editor,gps));
@@ -142,10 +145,21 @@ public final class PanelProvider extends ContentProvider {
             // A process death during a paused capture must not leave simulation disabled.
             String pending=store.getString("capture.gps","");
             if(!pending.isEmpty())config.put("gps",new JSONObject(pending));
-            if(Environments.migrate(store,config) || !pending.isEmpty()){
+            boot=android.provider.Settings.Global.getInt(c.getContentResolver(),android.provider.Settings.Global.BOOT_COUNT,0);
+            boolean reboot=store.getInt("motion.boot",boot)!=boot;
+            boolean migrate=Environments.migrate(store,config);
+            if(migrate || !pending.isEmpty() || reboot){
+                long pause=store.getLong("capture.started",0);
+                if(reboot || (!pending.isEmpty() && pause>0)){
+                    long delta=Math.max(0,SystemClock.elapsedRealtime()-pause);
+                    MotionModel.shift(config.getJSONObject("gps"),delta,reboot);
+                    profiles=profiles.shiftMotion(delta,reboot);
+                }
                 long next=revision+1;
-                if(store.edit().putString("config",config.toString()).putLong("revision",next)
-                        .remove("capture.gps").commit()) revision=next;
+                SharedPreferences.Editor change=store.edit().putString("config",config.toString()).putLong("revision",next)
+                        .putInt("motion.boot",boot).remove("capture.gps").remove("capture.started");
+                if(ScopeSource.SUPPORTED)change.putString("profiles",profiles.serialize());
+                if(change.commit()) revision=next;
             }
         }
         catch(JSONException e){return false;}
@@ -286,8 +300,9 @@ public final class PanelProvider extends ContentProvider {
         String old=pkg;
         edit.putString("config",data.toString()).putString("pkg",next)
              .putLong("revision",revision+1).putBoolean("mockMarker",mockMarker);
-        if(pausedGps==null)edit.remove("capture.gps");
-        else edit.putString("capture.gps",pausedGps.toString());
+        edit.putInt("motion.boot",boot);
+        if(pausedGps==null)edit.remove("capture.gps").remove("capture.started");
+        else edit.putString("capture.gps",pausedGps.toString()).putLong("capture.started",pauseStarted);
         if(ScopeSource.SUPPORTED)edit.putString("profiles",changed.serialize());
         if(!edit.commit()) throw new Exception("commit");
         revision++;
@@ -322,6 +337,7 @@ public final class PanelProvider extends ContentProvider {
         JSONObject next=new JSONObject(config.toString());
         next.put("gps",new JSONObject(saved.toString()).put("on",false));
         pausedGps=saved;
+        pauseStarted=SystemClock.elapsedRealtime();
         try{save(pkg,next);}
         catch(Exception failed){pausedGps=null;throw failed;}
         pauseId=id;
@@ -334,9 +350,13 @@ public final class PanelProvider extends ContentProvider {
         if(pausedGps==null)return;
         JSONObject saved=pausedGps;
         JSONObject restored=new JSONObject(config.toString());
-        restored.put("gps",saved);
+        JSONObject resumed=new JSONObject(saved.toString());
+        long delta=Math.max(0,SystemClock.elapsedRealtime()-pauseStarted);
+        MotionModel.shift(resumed,delta,false);
+        restored.put("gps",resumed);
+        AppProfiles shifted=profiles.shiftMotion(delta,false);
         pausedGps=null;
-        try{save(pkg,restored);}
+        try{commit(pkg,restored,prefs(getContext()).edit(),shifted);}
         catch(Exception failed){pausedGps=saved;throw failed;}
         pauseReadyAt=0;
     }
@@ -437,7 +457,12 @@ public final class PanelProvider extends ContentProvider {
             if(req.has("revision") && req.getLong("revision")!=revision)
                 return error("另一端已更新设置，请撤销旧草稿后重试");
             if("apply".equals(op)){
-                JSONObject data=validate(req.getJSONObject("config"));
+                JSONObject input=req.getJSONObject("config");
+                JSONObject data=validate(input);
+                JSONObject source=input.getJSONObject("gps");
+                JSONObject prev=editor.isEmpty() || profiles.has(editor)?effective(editor).getJSONObject("gps"):null;
+                MotionModel.configure(data.getJSONObject("gps"),source.has("motion")?source.getJSONObject("motion"):null,
+                    prev,now);
                 if(editor.isEmpty()){
                     Environments.retainLists(config,data);
                     save(pkg,data);
@@ -531,6 +556,9 @@ public final class PanelProvider extends ContentProvider {
                         JSONObject data=record.getJSONObject("data");
                         JSONObject opts=req.has("replay")?req.getJSONObject("replay"):null;
                         JSONObject nextConfig=Environments.config(slot,data,opts);
+                        JSONObject gps=nextConfig.getJSONObject("gps");
+                        if(gps.optBoolean("on") && req.has("motion"))
+                            MotionModel.configure(gps,req.getJSONObject("motion"),null,now);
                         if(editor.isEmpty())save(pkg,nextConfig);
                         else saveProfiles(profiles.bind(editor,nextConfig));
                     }
@@ -560,6 +588,8 @@ public final class PanelProvider extends ContentProvider {
                 "传统版只支持单应用。作用域共享需要安装现代版。";
         JSONObject displayed=effective(editor);
         return new JSONObject().put("pkg",pkg).put("label",label).put("config",displayed)
+            .put("motion",MotionModel.describe(displayed.getJSONObject("gps"),now))
+            .put("motionVersion",1)
             .put("profile",ScopeSource.SUPPORTED?profiles.summary(editor,config):null)
             .put("scopeMode",ScopeSource.SUPPORTED).put("scopePackages",new JSONArray(names))
             .put("scopeLabels",sessions.ready(now)?new JSONObject(scopeLabels):new JSONObject())
@@ -666,6 +696,9 @@ public final class PanelProvider extends ContentProvider {
                             result.putString("profileMode",mode);
                             result.putInt("slot",resolved.optInt("slot"));
                             result.putInt("sharedSlot",config.optInt("slot"));
+                            if(gps.optBoolean("on") && getContext().getPackageManager().checkPermission(
+                                    android.Manifest.permission.ACCESS_FINE_LOCATION,name)==PackageManager.PERMISSION_GRANTED)
+                                result.putString("motion",MotionModel.describe(gps,now).toString());
                         }
                         result.putBoolean("selected",selected);
                         result.putBoolean("scopeMode",ScopeSource.SUPPORTED);
