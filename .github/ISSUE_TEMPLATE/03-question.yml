@@ -1,0 +1,24 @@
+name: "安装和使用求助"
+description: "不知道怎么设置、怎么看结果，或不确定是不是故障，都可以来这里问。"
+title: "[求助] "
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [先搜一下有没有人提过](https://github.com/kyarurat/SignalLab/issues?q=is%3Aissue)。想反馈探针的读数、定位波动分析或固定样本自检？[去信号探针反馈](https://github.com/kyarurat/SignalProbe/issues/new/choose)。
+
+        **这里的内容会公开。** 尽量用虚构数据举例。截图或日志请遮住真实坐标、热点名称、MAC、IP、基站编号、设备标识和高德 Key。请勿上传完整日志、原始快照或签名文件。
+  - type: textarea
+    id: question
+    attributes:
+      label: 你想做什么，卡在哪一步？
+      description: 尽量写出你看到的提示，方便我们对照。
+      placeholder: 我只想让一个测试应用用快照里的 WLAN，其他应用沿用共享配置。应该在哪儿改？
+    validations:
+      required: true
+  - type: textarea
+    id: tried
+    attributes:
+      label: 已经试过哪些办法？（选填）
+      description: 可以说说在哪个界面，改过哪些开关。和安装有关的话，请带上信号台、Android 和 LSPosed 版本。

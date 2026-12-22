@@ -1,0 +1,32 @@
+name: "功能建议"
+description: "说说你想用信号台做什么，现在哪一步最费劲。"
+title: "[建议] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [先搜一下有没有人提过](https://github.com/kyarurat/SignalLab/issues?q=is%3Aissue)。想反馈探针的读数、定位波动分析或固定样本自检？[去信号探针反馈](https://github.com/kyarurat/SignalProbe/issues/new/choose)。
+
+        **这里的内容会公开。** 尽量用虚构数据举例。截图或日志请遮住真实坐标、热点名称、MAC、IP、基站编号、设备标识和高德 Key。请勿上传完整日志、原始快照或签名文件。
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 你在什么情况下会用到这个功能？
+      description: 说说你现在是怎么做的，哪里不方便。
+      placeholder: 我有好几份快照，隔两天就记不清每份是在哪种环境下采的。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 希望怎么改？
+      description: 描述一下你想要的操作或结果就好。
+      placeholder: 希望能给快照起个名字，在选择和绑定时都能看到。
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: 还有什么想补充的？（选填）
+      description: 可以写下试过的办法，或附一张遮掉个人信息的示意图。

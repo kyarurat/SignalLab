@@ -15,6 +15,7 @@
 | 只改基站，或者测试计费网络、运营商、本机 IP | [快照能回放哪些数据](#快照能回放哪些数据) |
 | 在地图上点选位置、看漂移轨迹，或用高德辅助采集 | [高德定位和地图选点](#高德定位和地图选点) |
 | 在电脑上调参数，手机上看结果 | [电脑面板](#电脑面板) |
+| 遇到问题或有想法 | [反馈故障](https://github.com/kyarurat/SignalLab/issues/new?template=01-bug.yml) · [功能建议](https://github.com/kyarurat/SignalLab/issues/new?template=02-feature.yml) · [使用求助](https://github.com/kyarurat/SignalLab/issues/new?template=03-question.yml) |
 
 只想看手机实际能读到哪些信号？可以单独装 [信号探针](https://github.com/kyarurat/SignalProbe)，不用 Root。加速度计、陀螺仪等传感器也能在探针里看，信号台目前只修改下文列出的读数。
 

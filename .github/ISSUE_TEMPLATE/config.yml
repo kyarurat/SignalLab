@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 查看信号台使用说明
+    url: https://github.com/kyarurat/SignalLab#readme
+    about: 先看看怎么启用模块、给不同应用单独设置位置和回放快照。
+  - name: 去信号探针反馈
+    url: https://github.com/kyarurat/SignalProbe/issues/new/choose
+    about: 想反馈探针的读数、定位波动分析或固定样本自检？请到信号探针反馈。

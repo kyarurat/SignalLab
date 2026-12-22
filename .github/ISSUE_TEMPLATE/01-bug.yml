@@ -1,0 +1,73 @@
+name: "反馈故障"
+description: "遇到闪退、功能没生效或读数不对，告诉我们怎么重现。"
+title: "[故障] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [先搜一下有没有人提过](https://github.com/kyarurat/SignalLab/issues?q=is%3Aissue)。想反馈探针的读数、定位波动分析或固定样本自检？[去信号探针反馈](https://github.com/kyarurat/SignalProbe/issues/new/choose)。
+
+        **这里的内容会公开。** 尽量用虚构数据举例。截图或日志请遮住真实坐标、热点名称、MAC、IP、基站编号、设备标识和高德 Key。请勿上传完整日志、原始快照或签名文件。
+  - type: dropdown
+    id: area
+    attributes:
+      label: 和哪项功能有关？
+      options:
+        - "安装、启用模块或作用域"
+        - "共享配置和应用独立配置"
+        - "定位、随机偏移或平滑漂移"
+        - "高德定位或地图选点"
+        - "WLAN 或蓝牙"
+        - "环境快照采集、绑定或回放"
+        - "基站或网络信息"
+        - "电脑面板或测试脚本"
+        - "其他 / 拿不准"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 信号台版本
+      description: 可以填版本号或自行编译时的提交编号。不确定就填「不清楚」。
+      placeholder: 例如 0.3.0
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: 手机和系统
+      description: 写上手机型号、Android / ROM 版本和 LSPosed 版本。如果用的是单应用兼容版，也请注明。
+      placeholder: 例如 MIX 4，Android 15，LineageOS 22，LSPosed 2.2.1，默认版
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: 当时改的是哪份配置？
+      description: 请写明在手机端还是电脑面板操作、测试应用是否在作用域内，以及「编辑对象」选了什么。涉及定位时，可以补充定位模式和「无定位时使用模拟位置」开关状态。
+      placeholder: 在手机端编辑「共享配置」。信号探针在作用域内，跟随共享配置，没有绑定快照。
+  - type: textarea
+    id: steps
+    attributes:
+      label: 怎么重现？
+      description: 按顺序写下你点了什么。偶尔出现的话，写最近一次的经过就好。
+      placeholder: |
+        1. 在信号探针启动固定样本自检，确认 WLAN 显示 ProbeWiFi。
+        2. 在信号台把共享配置的 WLAN 名称改为 HelloWiFi 并保存。
+        3. 切回探针查看 WLAN。
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: 你希望看到什么，实际看到了什么？
+      description: 如果有报错，贴出关键的几行即可。
+      placeholder: 例如，希望探针显示 HelloWiFi，实际仍是 ProbeWiFi。重新打开探针后也一样。
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 补充截图或日志（选填）
+      description: 只贴和问题有关的部分，先检查截图角落、通知栏和日志里有没有隐私信息。
