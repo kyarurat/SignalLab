@@ -1,0 +1,4 @@
+<resources>
+    <string name="module_name">信号台</string>
+    <string name="module_description">给选中的应用回放定位、WLAN、蓝牙与基站读数，按需测试网络类型、计费状态和本机 IP。</string>
+</resources>

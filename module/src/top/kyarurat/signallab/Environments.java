@@ -134,58 +134,97 @@ final class Environments {
             .put("gpsNote",data.optString("gpsNote"))
             .put("wifi",count(data,"wifi")).put("ble",count(data,"ble"))
             .put("cells",cellCount(data)).put("cellStatus",cells==null?"":cells.optString("status"))
+            .put("hasOperator",hasOperator(cells)).put("hasTransport",hasTransport(net))
+            .put("hasMetered",online(net) && net.opt("metered") instanceof Boolean)
             .put("hasNetwork",hasNetwork(data)).put("networkAvailable",net!=null&&net.optBoolean("available"))
             .put("networkType",networkType(net))
             .put("networkStatus",net==null?"":net.optString("status"))
-            .put("hasIp",net!=null && count(net,"addresses")>0)
+            .put("hasIp",online(net) && count(net,"addresses")>0)
             .put("hasDns",net!=null && count(net,"dns")>0)
             .put("hasLink",hasLink(net))
             .put("hasPublicIp",net!=null && net.has("publicIp"))
             .put("publicIpStatus",net==null?"":net.optString("publicIpStatus"));
     }
-    private static final String[] REPLAY_KEYS={"cells","transport","ip","publicIp","dns","link","full"};
+    static final int REPLAY_VERSION=2;
+    private static final String[] BASIC={"gps","connection","wifi","ble","cells"};
+    private static final String[] ADVANCED={"operator","transport","metered","ip"};
+    private static boolean hasOperator(JSONObject cells){
+        if(cells==null)return false;
+        if(!cells.optString("operator").isEmpty())return true;
+        JSONArray rows=cells.optJSONArray("items");
+        for(int i=0;rows!=null && i<rows.length();i++){
+            JSONObject item=rows.optJSONObject(i);
+            if(item!=null && (!item.optString("mcc").isEmpty() || !item.optString("mnc").isEmpty()))return true;
+        }
+        return false;
+    }
+    private static boolean online(JSONObject net){
+        return net!=null && "ok".equals(net.optString("status")) && net.optBoolean("available");
+    }
+    private static boolean transport(String name){
+        return name.matches("WIFI|CELLULAR|ETHERNET|BLUETOOTH|WIFI_AWARE|LOWPAN|USB|SATELLITE");
+    }
+    private static boolean hasTransport(JSONObject net){
+        if(!online(net))return false;
+        JSONArray types=net.optJSONArray("transports");
+        for(int i=0;types!=null && i<types.length();i++)
+            if(transport(types.optString(i)))return true;
+        return false;
+    }
+
+    // Never interpret pre-v2 "full" or network flags as permission to change an app's API readings.
     static JSONObject replay(JSONObject config)throws JSONException{
-        JSONObject flags=config.optJSONObject("replay");
+        boolean current=config.optInt("replayVersion")==REPLAY_VERSION;
+        JSONObject flags=current?config.optJSONObject("replay"):null;
         JSONObject selected=new JSONObject();
-        for(String key:REPLAY_KEYS)selected.put(key,flags!=null && flags.optBoolean(key));
+        for(String key:BASIC)selected.put(key,flags!=null && flags.optBoolean(key));
+        for(String key:ADVANCED)selected.put(key,flags!=null && flags.optBoolean(key));
         return selected;
     }
-    static void setReplay(JSONObject config,JSONObject data,JSONObject options)throws JSONException{
-        if(options==null)options=new JSONObject();
-        for(String key:REPLAY_KEYS){
-            if(options.has(key)&&!(options.opt(key) instanceof Boolean))throw new JSONException(key);
-        }
-        // A client must explicitly request the full snapshot. Preserve older
-        // panels' defaults instead of silently broadening their data access.
-        boolean all=options.optBoolean("full");
-        JSONObject net=data.optJSONObject("network");
-        boolean network=hasNetwork(data);
-        JSONObject flags=new JSONObject()
-            .put("full",all)
-            .put("cells",(all || options.optBoolean("cells",true)) && cellCount(data)>0)
-            .put("transport",(all || options.optBoolean("transport",true)) && network)
-            .put("ip",(all || options.optBoolean("ip")) && network && count(net,"addresses")>0)
-            .put("publicIp",(all || options.optBoolean("publicIp")) && network && net.has("publicIp"))
-            .put("dns",(all || options.optBoolean("dns")) && network && count(net,"dns")>0)
-            .put("link",(all || options.optBoolean("link")) && network && hasLink(net));
-        config.put("replay",flags);
+    private static boolean allowed(String key,String[] group){
+        for(String item:group)if(item.equals(key))return true;
+        return false;
     }
-    // Used only after the provider has authenticated the selected, same-signer probe.
+    private static JSONObject selection(JSONObject data,JSONObject options)throws JSONException{
+        boolean current=options!=null && options.has("version");
+        if(current){
+            Object version=options.get("version");
+            if(!(version instanceof Number) || ((Number)version).doubleValue()!=REPLAY_VERSION)
+                throw new JSONException("version");
+            java.util.Iterator<?> keys=options.keys();
+            while(keys.hasNext()){
+                String key=(String)keys.next();
+                if("version".equals(key))continue;
+                if(!(allowed(key,BASIC)||allowed(key,ADVANCED)) || !(options.get(key) instanceof Boolean))
+                    throw new JSONException(key);
+            }
+        } else {
+            if(options!=null)for(java.util.Iterator<?> it=options.keys();it.hasNext();)
+                if(!(options.get((String)it.next()) instanceof Boolean))throw new JSONException("flag");
+            options=new JSONObject();
+        }
+        JSONObject net=data.optJSONObject("network");
+        JSONObject flags=new JSONObject()
+            .put("gps",data.has("gps")).put("connection",data.has("connection"))
+            .put("wifi",count(data,"wifi")>0).put("ble",count(data,"ble")>0)
+            .put("cells",cellCount(data)>0)
+            .put("operator",hasOperator(data.optJSONObject("cells")))
+            .put("transport",hasTransport(net))
+            .put("metered",online(net) && net.opt("metered") instanceof Boolean)
+            .put("ip",online(net) && count(net,"addresses")>0);
+        for(String key:BASIC)if(!options.optBoolean(key,true))flags.put(key,false);
+        for(String key:ADVANCED)if(!current || !options.optBoolean(key))flags.put(key,false);
+        return flags;
+    }
+
+    // Show the private record separately from what the probe actually reads through Android APIs.
     static JSONObject probeSnapshot(SharedPreferences prefs,JSONObject config,long revision)throws JSONException{
         int slot=config.optInt("slot");
         JSONObject record=slot==0?null:read(prefs,slot);
         JSONObject result=new JSONObject().put("slot",record==null?0:slot).put("revision",revision)
-            .put("replay",replay(config));
-        if(record!=null){
-            JSONObject data=record.getJSONObject("data");
-            if(result.getJSONObject("replay").optBoolean("full")){
-                result.put("snapshot",data).put("name",record.optString("name"))
-                    .put("capturedAt",record.optLong("capturedAt")).put("savedAt",record.optLong("savedAt"));
-            }else{
-                result.put("snapshot",new JSONObject().put("cells",data.optJSONObject("cells"))
-                    .put("network",data.optJSONObject("network")));
-            }
-        }
+            .put("replayVersion",REPLAY_VERSION).put("replay",replay(config));
+        if(record!=null)result.put("snapshot",record.getJSONObject("data")).put("name",record.optString("name"))
+            .put("capturedAt",record.optLong("capturedAt")).put("savedAt",record.optLong("savedAt"));
         return result;
     }
     static JSONObject describe(SharedPreferences prefs,int active)throws JSONException{
@@ -208,10 +247,11 @@ final class Environments {
     }
     // Keep representatives in the editable fields. The full lists stay in private
     // storage and are sent only to the selected app while the slot is active.
-    static JSONObject config(int slot,JSONObject data)throws JSONException{
+    static JSONObject config(int slot,JSONObject data,JSONObject options)throws JSONException{
         JSONObject cfg=new JSONObject(PanelProvider.DEFAULTS);
-        cfg.put("slot",slot);
-        if(data.has("gps")){
+        JSONObject flags=selection(data,options);
+        cfg.put("slot",slot).put("replayVersion",REPLAY_VERSION).put("replay",flags);
+        if(flags.getBoolean("gps")){
             JSONObject g=data.getJSONObject("gps");
             cfg.getJSONObject("gps").put("on",true).put("fallback",true)
                 .put("lat",g.getDouble("lat")).put("lon",g.getDouble("lon"))
@@ -219,8 +259,8 @@ final class Environments {
         }
         for(String channel:new String[]{"wifi","ble"}){
             boolean wlan="wifi".equals(channel);
-            JSONObject row=wlan?data.optJSONObject("connection"):null;
-            if(row==null && count(data,channel)>0)row=data.getJSONArray(channel).getJSONObject(0);
+            JSONObject row=wlan && flags.getBoolean("connection") ? data.optJSONObject("connection"):null;
+            if(row==null && flags.getBoolean(channel))row=data.getJSONArray(channel).getJSONObject(0);
             if(row==null)continue;
             String k=wlan?"ssid":"name", addr=wlan?"bssid":"address", name=row.optString(k,"");
             if(name.trim().isEmpty() || name.matches("(?s).*\\p{Cntrl}.*") || name.getBytes(StandardCharsets.UTF_8).length>32)
@@ -241,14 +281,31 @@ final class Environments {
         }
         if(old.getJSONObject("gps").getBoolean("on") &&
             old.getJSONObject("gps").toString().equals(edited.getJSONObject("gps").toString()))edited.put("slot",active);
-        JSONObject flags=old.optJSONObject("replay");
-        if(flags!=null){
-            boolean keep=edited.has("slot");
-            for(String key:REPLAY_KEYS)keep|=flags.optBoolean(key);
-            if(keep)edited.put("slot",active).put("replay",flags);
+        if(old.optInt("replayVersion")==REPLAY_VERSION){
+            JSONObject flags=replay(old);
+            if(!edited.optBoolean("wifiList"))flags.put("wifi",false).put("connection",false);
+            if(!edited.optBoolean("bleList"))flags.put("ble",false);
+            if(!old.getJSONObject("gps").toString().equals(edited.getJSONObject("gps").toString()))flags.put("gps",false);
+            boolean keep=edited.has("slot") || flags.optBoolean("cells");
+            for(String key:ADVANCED)keep|=flags.optBoolean(key);
+            if(keep)edited.put("slot",active).put("replayVersion",REPLAY_VERSION).put("replay",flags);
         }
     }
-    static String wireConfig(SharedPreferences prefs,JSONObject saved,boolean mockMarker)throws JSONException{
+    // Older active snapshot configs may have probe-only flags. Preserve their existing three channels.
+    static boolean migrate(SharedPreferences prefs,JSONObject saved)throws JSONException{
+        int slot=saved.optInt("slot");
+        if(slot==0 || saved.optInt("replayVersion")==REPLAY_VERSION)return false;
+        JSONObject record=read(prefs,slot);
+        if(record==null)return false;
+        JSONObject flags=selection(record.getJSONObject("data"),new JSONObject().put("version",REPLAY_VERSION)
+            .put("gps",saved.getJSONObject("gps").optBoolean("on"))
+            .put("wifi",saved.optBoolean("wifiList")).put("connection",saved.optBoolean("wifiList"))
+            .put("ble",saved.optBoolean("bleList")).put("cells",false));
+        saved.put("replay",flags).put("replayVersion",REPLAY_VERSION);
+        return true;
+    }
+    static String wireConfig(SharedPreferences prefs,JSONObject saved,boolean mockMarker,
+                             boolean allowCells,boolean allowNetwork)throws JSONException{
         // Edited but disabled channels stay in the controller. A scoped app may
         // inspect the whole IPC payload, including fields its hooks never use.
         JSONObject config=new JSONObject(PanelProvider.DEFAULTS);
@@ -260,17 +317,43 @@ final class Environments {
         }
         // Marker policy is global, never part of a channel or a captured/manual record.
         config.put("mockMarker",mockMarker);
-        if(!config.optBoolean("wifiList")&&!config.optBoolean("bleList"))return config.toString();
         int slot=saved.optInt("slot");
         if(slot==0)return config.toString();
         JSONObject record=read(prefs,slot);
         if(record==null)return config.toString();
         JSONObject env=new JSONObject(), data=record.getJSONObject("data");
+        JSONObject flags=replay(saved);
         if(config.optBoolean("wifiList")){
-            env.put("wifi",data.optJSONArray("wifi"));
-            env.put("connection",data.optJSONObject("connection"));
+            if(flags.optBoolean("wifi"))env.put("wifi",data.optJSONArray("wifi"));
+            if(flags.optBoolean("connection"))env.put("connection",data.optJSONObject("connection"));
         }
-        if(config.optBoolean("bleList"))env.put("ble",data.optJSONArray("ble"));
+        if(config.optBoolean("bleList") && flags.optBoolean("ble"))env.put("ble",data.optJSONArray("ble"));
+        JSONObject radio=data.optJSONObject("cells"), net=data.optJSONObject("network");
+        boolean cells=flags.optBoolean("cells"), operator=flags.optBoolean("operator");
+        if(allowCells && radio!=null && (cells || operator)){
+            JSONArray rows=radio.optJSONArray("items"), selected=new JSONArray();
+            for(int i=0;rows!=null && i<rows.length();i++){
+                JSONObject row=rows.getJSONObject(i);
+                JSONObject dst=new JSONObject().put("type",row.optString("type"));
+                if(cells)for(String k:new String[]{"id","area","pci","psc","cpid","sid","dbm"})
+                    if(row.has(k))dst.put(k,row.get(k));
+                if(operator){
+                    for(String k:new String[]{"mcc","mnc","registered"})if(row.has(k))dst.put(k,row.get(k));
+                }
+                selected.put(dst);
+            }
+            env.put("cells",selected);
+            if(operator && radio.has("operator"))env.put("operator",radio.get("operator"));
+        }
+        if(allowNetwork && online(net)){
+            if(flags.optBoolean("transport")){
+                JSONArray types=net.getJSONArray("transports"), selected=new JSONArray();
+                for(int i=0;i<types.length();i++)if(transport(types.optString(i)))selected.put(types.get(i));
+                env.put("transports",selected);
+            }
+            if(flags.optBoolean("metered"))env.put("metered",net.getBoolean("metered"));
+            if(flags.optBoolean("ip"))env.put("addresses",net.getJSONArray("addresses"));
+        }
         return config.put("environment",env).toString();
     }
 }

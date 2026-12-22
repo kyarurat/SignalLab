@@ -15,6 +15,7 @@
     <queries>
         <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
         <package android:name="org.lsposed.manager"/>
+        <package android:name="top.kyarurat.signalprobe.peer"/>
     </queries>
     <application android:allowBackup="false" android:label="信号台" android:icon="@drawable/signal" android:theme="@android:style/Theme.Material.Light.NoActionBar" android:usesCleartextTraffic="false">
         <meta-data android:name="xposedmodule" android:value="true"/>

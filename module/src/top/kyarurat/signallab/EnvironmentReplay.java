@@ -6,8 +6,6 @@ import android.bluetooth.le.ScanResult;
 import android.net.wifi.WifiSsid;
 import android.os.Build;
 import android.os.SystemClock;
-import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
@@ -159,7 +157,7 @@ final class EnvironmentReplay {
     private static Object original(Method getter, Object receiver) {
         if (getter == null) return null;
         try { return XposedBridge.invokeOriginalMethod(getter, receiver, NO_ARGS); }
-        catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) { return null; }
+        catch (Throwable ignored) { return null; }
     }
 
     void remember(ScanResult scan, BluetoothDevice device) {

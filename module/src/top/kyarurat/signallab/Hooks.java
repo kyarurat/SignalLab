@@ -1,7 +1,7 @@
 package top.kyarurat.signallab;
 
 import android.app.Application;
-import android.app.AndroidAppHelper;
+import android.app.Instrumentation;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.le.ScanRecord;
 import android.bluetooth.le.ScanResult;
@@ -13,8 +13,6 @@ import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.net.wifi.WifiSsid;
 import android.os.*;
-import de.robv.android.xposed.*;
-import de.robv.android.xposed.callbacks.XC_LoadPackage;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.lang.ref.WeakReference;
@@ -22,7 +20,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.json.*;
 
 /** Runs in a scoped app. No radio scans, socket, disk writes or IPC on a getter's thread. */
-public final class Hooks implements IXposedHookLoadPackage {
+final class Hooks {
     private static final Uri ENDPOINT=Uri.parse("content://top.kyarurat.signallab.control/session");
     private static final AtomicBoolean started=new AtomicBoolean();
     private static volatile Frame current;
@@ -31,6 +29,8 @@ public final class Hooks implements IXposedHookLoadPackage {
 
     static final class Frame {
         final long revision;
+        final int permissions;
+        final RadioReadings radio;
         volatile long until;
         final String[] raw=new String[TITLES.length], out=new String[TITLES.length];
         final long[] times=new long[TITLES.length];
@@ -44,8 +44,9 @@ public final class Hooks implements IXposedHookLoadPackage {
         final boolean wifiList,bleList,hasConnection;
         final int frequency;
         private String syntheticSource;
-        Frame(long rev,String data)throws JSONException{
+        Frame(long rev,String data,int mask)throws JSONException{
             revision=rev;
+            permissions=mask;
             JSONObject c=new JSONObject(data),g=c.getJSONObject("gps"),w=c.getJSONObject("wifi"),b=c.getJSONObject("ble");
             if(g.getBoolean("on")){
                 overrides[0]=g.getDouble("lat"); overrides[1]=g.getDouble("lon");
@@ -55,6 +56,7 @@ public final class Hooks implements IXposedHookLoadPackage {
             fallback=g.getBoolean("on")&&g.optBoolean("fallback",false);
             mockMarker=c.optBoolean("mockMarker",true);
             JSONObject env=c.optJSONObject("environment");
+            radio=env==null?null:new RadioReadings(env);
             replay=env==null?null:new EnvironmentReplay(env);
             wifiList=replay!=null && c.optBoolean("wifiList") && w.getBoolean("on");
             bleList=replay!=null && c.optBoolean("bleList") && b.getBoolean("on");
@@ -124,6 +126,10 @@ public final class Hooks implements IXposedHookLoadPackage {
         Frame f=current;
         return f!=null&&SystemClock.elapsedRealtime()<f.until?f:null;
     }
+    static RadioReadings radio(){
+        Frame frame=active();
+        return frame==null?null:frame.radio;
+    }
     static Frame fallback(){
         Frame f=active();
         return f!=null&&f.fallback?f:null;
@@ -142,7 +148,9 @@ public final class Hooks implements IXposedHookLoadPackage {
                     if(b==null || b.getString("cfg")==null) current=null;
                     else{
                         long rev=b.getLong("rev");
-                        Frame next=(prev!=null&&prev.revision==rev)?prev:new Frame(rev,b.getString("cfg"));
+                        int mask=b.getInt("permissions",0);
+                        Frame next=(prev!=null&&prev.revision==rev && prev.permissions==mask)
+                            ?prev:new Frame(rev,b.getString("cfg"),mask);
                         next.until=SystemClock.elapsedRealtime()+3500;
                         current=next;
                     }
@@ -227,11 +235,17 @@ public final class Hooks implements IXposedHookLoadPackage {
             }
         });
     }
-    @Override public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp){
-        if(!lp.isFirstApplication || android.os.Process.myUid()<10000 || lp.appInfo==null ||
-            "android".equals(lp.packageName)||"top.kyarurat.signallab".equals(lp.packageName)||
-            "com.android.systemui".equals(lp.packageName))return;
-        final String target=lp.packageName;
+    static void attached(String target,Application app){
+        if(app!=null && target.equals(app.getPackageName()) && eligible(target))start(app,target);
+    }
+    private static boolean eligible(String target){
+        if(target==null || android.os.Process.myUid()%100000<10000 ||
+            "android".equals(target)||"top.kyarurat.signallab".equals(target)||
+            "com.android.systemui".equals(target))return false;
+        return true;
+    }
+    static void install(String target){
+        if(!eligible(target))return;
         if(Build.VERSION.SDK_INT>=31){
             try{LocationFallback.install();}
             catch(Throwable incompatible){XposedBridge.log("SignalLab: location listener API unavailable");}
@@ -239,6 +253,13 @@ public final class Hooks implements IXposedHookLoadPackage {
         hook(Application.class,"attach",new XC_MethodHook(){
             @Override protected void afterHookedMethod(MethodHookParam p){
                 Application app=(Application)p.thisObject;
+                if(target.equals(app.getPackageName()))start(app,target);
+            }
+        });
+        hook(Instrumentation.class,"callApplicationOnCreate",new XC_MethodHook(){
+            @Override protected void beforeHookedMethod(MethodHookParam p){
+                if(p.args.length!=1 || !(p.args[0] instanceof Application))return;
+                Application app=(Application)p.args[0];
                 if(target.equals(app.getPackageName()))start(app,target);
             }
         });
@@ -256,6 +277,7 @@ public final class Hooks implements IXposedHookLoadPackage {
             }
         });
         wifiScan();
+        RadioHooks.install();
         hook(ScanResult.class,"getDevice",new XC_MethodHook(){
             @Override protected void afterHookedMethod(MethodHookParam p){
                 if(p.hasThrowable()||p.getResult()==null)return;
@@ -276,7 +298,5 @@ public final class Hooks implements IXposedHookLoadPackage {
         getter(BluetoothDevice.class,"getName",8);
         getter(BluetoothDevice.class,"getAddress",9);
         getter(ScanResult.class,"getRssi",10);
-        Application app=AndroidAppHelper.currentApplication();
-        if(app!=null&&target.equals(app.getPackageName()))start(app,target);
     }
 }

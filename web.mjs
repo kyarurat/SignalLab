@@ -17,8 +17,9 @@ const FILES = new Map([
   ['/app.js', ['app.js', 'text/javascript']],
   ['/style.css', ['style.css', 'text/css']],
 ]);
-const OPS = new Set(['state', 'apps', 'select', 'apply', 'reset', 'launch', 'manager',
-  'mark', 'capture', 'captureCancel', 'discard', 'store', 'activate', 'delete']);
+const OPS = new Set(['state', 'apps', 'select', 'apply', 'reset', 'launch', 'manager','refreshScope',
+  'mark', 'capture', 'captureCancel', 'discard', 'store', 'activate', 'delete',
+  'editProfile', 'follow', 'resetAll']);
 const PACKAGE = /^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$/;
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 const run = promisify(execFile);
@@ -110,7 +111,9 @@ export async function dispatch(request, serial, runAdb = adb) {
         // Only the issuing request holds this launch ticket. If the Activity
         // already started, the phone rejects the abort. A lost USB link is
         // covered by the phone's independent launch timeout.
-        await dispatch({ op: 'captureAbort', pkg, revision, ticket }, serial, runAdb).catch(() => {});
+        const guard = request.probeOnly === true ? {probeOnly:true} : {};
+        if (typeof request.editPkg === 'string') guard.editPkg = request.editPkg;
+        await dispatch({ op: 'captureAbort', pkg, revision, ticket, ...guard }, serial, runAdb).catch(() => {});
         throw err;
       }
     } else if (!result.capturePause?.active) {

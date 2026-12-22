@@ -42,13 +42,17 @@
     </header>
     <div class="alert" id="warning" role="alert" hidden></div>
     <section id="target" aria-label="目标应用">
+      <div class="scope-bar" id="scope-bar" hidden>
+        <strong id="scope-summary" role="status"></strong>
+        <button id="refresh-scope" type="button" class="soft" disabled>刷新作用域</button>
+      </div>
       <div class="target-top">
-        <span>目标应用</span><span class="connection" id="online">等待连接</span><time id="last"></time>
+        <span id="target-title">目标应用</span><span class="connection" id="online">等待连接</span><time id="last"></time>
       </div>
       <div class="app-row">
         <span class="app-icon"><svg class="icon"><use href="#grid"/></svg></span>
         <div class="identity"><h2 id="label">正在加载…</h2><p id="pkg"></p></div>
-        <button id="choose" class="soft" disabled><svg class="icon"><use href="#swap"/></svg>切换</button>
+        <button id="choose" class="soft" disabled><svg class="icon"><use href="#swap"/></svg><span id="choose-label">切换</span></button>
       </div>
       <div class="target-actions">
         <button id="launch" disabled>打开应用<svg class="icon"><use href="#open"/></svg></button>
@@ -58,8 +62,23 @@
     </section>
     <div class="scope">
       <svg class="icon"><use href="#info"/></svg>
-      <p id="scope-text">请在 LSPosed 的模块作用域中勾选目标应用，再彻底关闭并重新打开该应用。</p>
+      <div>
+        <p id="scope-error" role="alert" hidden></p>
+        <p id="scope-text">请在 LSPosed 的模块作用域中勾选目标应用，再彻底关闭并重新打开该应用。</p>
+      </div>
     </div>
+    <section id="profiles" aria-label="分应用配置" hidden>
+      <div class="profile-row">
+        <label for="profile-select">编辑对象</label>
+        <span id="profile-mode" role="status"></span>
+      </div>
+      <select id="profile-select" aria-describedby="profile-hint" autocomplete="off"></select>
+      <p id="profile-hint"></p>
+      <div class="profile-row">
+        <button id="profile-current" class="text" type="button">编辑正在查看的应用</button>
+        <button id="profile-reset-all" class="text" type="button">恢复全部配置</button>
+      </div>
+    </section>
     <button id="env-open" aria-haspopup="dialog" aria-controls="environments" hidden>
       <svg class="icon"><use href="#layers"/></svg>
       <span class="env-identity">环境快照<small id="env-summary"></small></span>
@@ -84,7 +103,7 @@
         <button class="text" id="active-details" aria-haspopup="dialog" aria-controls="snapshot-details" hidden>查看详情</button>
       </div>
       <details id="snapshot-modes">
-        <summary id="snapshot-modes-title">基站和网络回放说明</summary>
+        <summary id="snapshot-modes-title">快照模拟项目</summary>
         <p id="snapshot-modes-text"></p>
       </details>
     </section>
@@ -98,10 +117,11 @@
 
     <div class="section-title">
       <h2>信号通道</h2>
-      <button id="reset" class="text" disabled><svg class="icon"><use href="#restore"/></svg>全部恢复</button>
+      <button id="reset" class="text" disabled><svg class="icon"><use href="#restore"/></svg><span id="reset-label">全部恢复</span></button>
     </div>
+    <p class="note" id="channel-source" hidden></p>
     <div id="channels"></div>
-    <p class="note">仅处理目标应用已有权限可读取的数据。更改在下次读取时生效，不会改变系统定位或实际的无线连接。</p>
+    <p class="note">仅处理各应用已有权限可读取的数据。更改在下次读取时生效，不会改变系统定位或实际的无线连接。</p>
   </main>
 
   <template id="channel">
@@ -146,7 +166,7 @@
       <div class="capture-box">
         <div id="public-ip-option" hidden>
           <label><input id="capture-public-ip" type="checkbox" autocomplete="off" aria-describedby="public-ip-hint">查询公网 IP <small>仅本次</small></label>
-          <p class="env-tip" id="public-ip-hint">勾选后，手机会访问 api64.ipify.org 查询出口 IP。</p>
+          <p class="env-tip" id="public-ip-hint">勾选后，手机会访问 api64.ipify.org 查询出口 IP。结果仅供查看。</p>
         </div>
         <button class="primary" id="capture"><svg class="icon"><use href="#gps"/></svg><span id="capture-text">采集当前环境</span></button>
         <button class="text" id="env-cancel-capture" type="button" hidden>取消并恢复位置模拟</button>
@@ -164,35 +184,47 @@
             <select aria-label="保存到哪个槽位" id="env-slot"></select>
             <button class="primary" id="store">保存</button>
           </div>
-          <p class="env-tip">采集结果暂存 5 分钟。保存后，点「应用」切换快照。</p>
+          <p class="env-tip" id="store-hint"></p>
           <button class="text" id="discard" type="button" hidden>丢弃这次采集结果</button>
         </div>
       </div>
       <div class="env-head">
         <h3 id="saved-title">已保存的快照</h3>
-        <button id="env-reset" class="text"><svg class="icon"><use href="#restore"/></svg>全部恢复</button>
+        <button id="env-reset" class="text"><svg class="icon"><use href="#restore"/></svg><span id="env-reset-label">全部恢复</span></button>
       </div>
-      <div id="probe-replay" role="group" aria-labelledby="replay-title" aria-describedby="replay-hint" hidden>
-        <strong id="replay-title">探针回放</strong>
-        <span id="replay-active" role="status" hidden></span>
-        <div class="replay-options" id="replay-all" hidden>
-          <label><input id="replay-full" type="checkbox" role="switch" autocomplete="off" checked>完整回放</label>
-          <p class="env-tip">把已采集的全部数据交给探针。关闭后可单独选择基站和网络项目。</p>
-        </div>
-        <div class="replay-options" id="replay-custom">
-          <label><input id="replay-cells" type="checkbox" role="switch" autocomplete="off" checked>基站</label>
-          <label><input id="replay-transport" type="checkbox" role="switch" autocomplete="off" checked><span id="transport-label">网络类型</span></label>
-          <label><input id="replay-ip" type="checkbox" role="switch" autocomplete="off">本机 IP</label>
-          <label id="publicIp-option" hidden><input id="replay-publicIp" type="checkbox" role="switch" autocomplete="off">公网 IP</label>
-          <label id="dns-option" hidden><input id="replay-dns" type="checkbox" role="switch" autocomplete="off">DNS</label>
-          <label id="link-option" hidden><input id="replay-link" type="checkbox" role="switch" autocomplete="off">接口、MTU、网关和路由</label>
-        </div>
-        <p class="env-tip" id="replay-hint">选好后点「应用」或「重新应用」。仅改变信号探针里的读数，手机的连接、DNS、路由和公网 IP 均不变。</p>
+      <p id="replay-active" role="status" hidden></p>
+      <div id="replay-options" hidden>
+        <section aria-labelledby="basic-title">
+          <h4 id="basic-title">基础环境 <small>默认开启</small></h4>
+          <div class="replay-grid">
+            <label><input id="replay-gps" type="checkbox" autocomplete="off" checked>卫星定位</label>
+            <label><input id="replay-connection" type="checkbox" autocomplete="off" checked>WLAN 连接</label>
+            <label><input id="replay-wifi" type="checkbox" autocomplete="off" checked>周边 WLAN</label>
+            <label><input id="replay-ble" type="checkbox" autocomplete="off" checked>蓝牙 BLE</label>
+            <label><input id="replay-cells" type="checkbox" autocomplete="off" checked>基站及信号强度</label>
+          </div>
+          <p class="env-tip">基站按相同制式依次匹配已有小区。只替换有记录的字段，运营商需另选。</p>
+        </section>
+        <section aria-labelledby="advanced-title" aria-describedby="advanced-hint">
+          <h4 id="advanced-title">高级环境 <small>每次应用前单独勾选</small></h4>
+          <div class="replay-grid">
+            <label><input id="replay-operator" type="checkbox" autocomplete="off">运营商</label>
+            <label><input id="replay-transport" type="checkbox" autocomplete="off">网络类型</label>
+            <label><input id="replay-metered" type="checkbox" autocomplete="off">计费状态</label>
+            <label><input id="replay-ip" type="checkbox" autocomplete="off">本机 IP</label>
+          </div>
+          <p class="env-tip" id="advanced-hint">运营商含 MCC 和 MNC。网络类型指默认网络的 WLAN、移动网络等。高级项可能影响应用的下载或联网判断。</p>
+        </section>
+        <section aria-labelledby="readonly-title">
+          <h4 id="readonly-title">网络连接参数 <small>只读</small></h4>
+          <p class="env-tip">连接和验证状态、DNS、接口、MTU、网关、路由和公网 IP 只供对照。点「查看详情」可在手机上查看原始记录。</p>
+        </section>
+        <p id="replay-hint" class="env-tip">选好项目后，点下方快照的「应用」。重新应用会替换原来的选择，未勾选或未采到的项目保留真实读数。</p>
       </div>
-      <p class="env-tip" id="network-privacy" hidden>基站和网络只在同签名的信号探针里回放。对其他应用，这两类数据仅供查看。</p>
+      <p class="env-tip" id="replay-legacy" hidden>当前手机端仅支持旧版快照，应用时只使用定位、WLAN 和蓝牙。升级手机端后可分组选择。</p>
       <div id="env-slots"></div>
-      <p class="env-tip">有坐标时会开启卫星定位和「无定位时使用模拟位置」。补发位置是否带标记由页面顶部的全局开关决定。缺少数据的通道会关闭，未获得定位也能保存无线环境。蓝牙只替换已有广播。</p>
-      <p class="env-tip">修改定位参数可保留固定的无线列表。修改 WLAN 或蓝牙参数后，对应通道会退出固定列表。</p>
+      <p class="env-tip">选用快照坐标时会开启卫星定位和「无定位时使用模拟位置」。补发位置是否带标记由页面顶部的全局开关决定。未获得定位也能保存无线环境。蓝牙只替换已有广播。</p>
+      <p class="env-tip" id="env-edit-hint">修改定位参数可保留固定的无线列表。修改 WLAN 或蓝牙参数后，对应通道会退出固定列表。</p>
     </div>
     <div id="env-message" role="status" hidden></div>
   </dialog>
@@ -212,15 +244,15 @@
       <button class="text" id="close-picker" aria-label="关闭"><svg class="icon"><use href="#close"/></svg></button>
     </div>
     <label class="search"><svg class="icon"><use href="#find"/></svg><input type="search" id="search" placeholder="搜索应用名称或包名" aria-label="搜索应用名称或包名" autocomplete="off" spellcheck="false"></label>
-    <p class="reminder">切换后，原应用将恢复真实数据。新应用仍需加入 LSPosed 作用域。</p>
+    <p class="reminder" id="picker-hint">切换后，原应用将恢复真实数据。新应用仍需加入 LSPosed 作用域。</p>
     <div id="apps"></div>
   </dialog>
   <dialog id="scope-help" aria-labelledby="scope-title">
     <h2 id="scope-title">设置作用域</h2>
-    <p>在 LSPosed 管理器里打开「模块 → 信号台」，勾选目标应用。如果用的是寄生版，可以从 LSPosed 通知打开管理器。</p>
-    <p>彻底关闭并重开目标应用，再回到这里查看读数。</p>
+    <p>在 LSPosed 管理器里打开「模块 → 信号台」，勾选要测试的应用。如果用的是寄生版，可以从 LSPosed 通知打开管理器。</p>
+    <p id="scope-instructions">彻底关闭并重开目标应用，再回到这里查看读数。</p>
     <p id="manager-info" hidden>电脑端的快捷按钮会通过 ADB 和 su 执行 zygisk_lsposed 的 action.sh。也可以直接在手机上打开管理器。</p>
-    <p>信号台每次只处理一个应用。切换时，上一个应用会恢复原值。</p>
+    <p id="scope-behavior">信号台每次只处理一个应用。切换时，上一个应用会恢复原值。</p>
     <div class="confirm-actions"><button class="text" id="open-manager">打开独立管理器</button><button class="primary" id="close-help">明白了</button></div>
   </dialog>
   <dialog id="confirm" aria-labelledby="confirm-title">

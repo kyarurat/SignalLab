@@ -25,6 +25,19 @@
   const scopeHint = $('scope-text').textContent;
   let state, editingBase, busy = false, connected = false, pulling = false;
   let timer, toastTimer, generation = 0, apps = [];
+  const shared = () => state?.scopeMode === true;
+  const scopePackages = data => Array.isArray(data?.scopePackages) ? data.scopePackages : [];
+  const profiles = (data = state) => data?.scopeMode === true && typeof data.profile?.editPkg === 'string';
+  const editing = (data = state) => profiles(data) ? data.profile.editPkg : '';
+  const bindings = () => profiles() ? state.profile.bindings || [] : [];
+  const unavailable = () => !!editing() && !scopePackages(state).includes(editing());
+  const channelLocked = ch => unavailable() || (!!editing() && ch.id !== 'gps');
+  const paused = () => shared() && !!state.scopeError && !scopePackages(state).length;
+  const canObserve = () => !!state.pkg && (!shared() || scopePackages(state).includes(state.pkg));
+  const scopeSummary = () => (profiles() ? '作用域' : '作用域共享') + (paused() ? ' · 暂停分发' : '') +
+    ' · ' + (state.scopeCount ?? scopePackages(state).length) +
+    ' 个应用 · ' + (state.scopeOnline || 0) + ' 个在线' +
+    (Number.isInteger(state.scopeSynced) ? ' · ' + state.scopeSynced + ' 个已同步' : '');
   const make = (tag, className, text = '') => {
     const el = document.createElement(tag);
     el.className = className;
@@ -75,7 +88,7 @@
   function expand(ch, open) {
     ch.editor.hidden = !open;
     ch.more.setAttribute('aria-expanded', String(open));
-    show(ch.more.querySelector('span'), open ? '收起参数' : '编辑' + ch.action);
+    show(ch.more.querySelector('span'), open ? '收起参数' : (channelLocked(ch) ? '查看' : '编辑') + ch.action);
   }
 
   function build(ch) {
@@ -217,13 +230,14 @@
     const edited = channels.filter(ch => changed(ch, base.config));
     if (edited.length) editingBase = base;
     else if (editingBase) resetFields();
-    const conflict = editingBase && (state.pkg !== base.pkg || state.revision !== base.revision);
+    const conflict = editingBase && (state.pkg !== base.pkg || state.revision !== base.revision || editing() !== editing(base) ||
+      state.scopeMode !== base.scopeMode || JSON.stringify(scopePackages(state)) !== JSON.stringify(scopePackages(base)));
     const capturePending = !!state.capturePause?.active || !!state.env?.capturing;
-    const disabled = !connected || busy || !state.pkg || capturePending;
+    const disabled = !connected || busy || (!shared() && !state.pkg) || capturePending;
     const markerOn = state.mockMarker !== false;
     show($('mock-marker-status'), markerOn ? '开启' : '关闭');
     $('mock-marker').setAttribute('aria-checked',String(markerOn));
-    $('mock-marker').disabled = disabled || !!editingBase;
+    $('mock-marker').disabled = disabled || !!editingBase || unavailable();
     for (const ch of channels) {
       const pending = edited.includes(ch);
       const mode = ch.get('.mode');
@@ -231,7 +245,7 @@
       mode.classList.toggle('pending', pending);
       show(mode, pending ? (ch.on ? '待修改' : '待保存 · 关') : ch.on ? '已开启' : '原值');
       if (ch.id === 'gps') {
-        ch.map.disabled = disabled || !state.config.gps.on;
+        ch.map.disabled = disabled || !state.config.gps.on || unavailable() || !!editingBase;
         show(ch.map, pending ? '应用更改后选点' : '地图选点');
         const enabled = ch.controls.fallback.getAttribute('aria-checked') === 'true';
         const modified = enabled !== (base.config.gps.fallback === true);
@@ -241,8 +255,8 @@
         if (!pending && ch.on && enabled) show(mode,markerOn ? '开启 · 含模拟' : '开启 · 模拟（无标记）');
       }
       ch.toggle.setAttribute('aria-checked', String(ch.on));
-      ch.toggle.disabled = disabled;
-      for (const input of Object.values(ch.controls)) input.disabled = disabled;
+      ch.toggle.disabled = disabled || channelLocked(ch) || !!conflict;
+      for (const input of Object.values(ch.controls)) input.disabled = ch.toggle.disabled;
       if (ch.id === 'gps' && state.supportsFallback === false) {
         ch.controls.fallback.disabled = true;
         show($('gps-fallback-status'),'需要 Android 12');
@@ -253,39 +267,136 @@
     show($('dock').querySelector('.draft'), conflict ? '配置已变化，请撤销后重试' :
       edited.every(ch => !ch.on) && !edited.some(ch => base.config[ch.id].on) ? '仅保存，不开启' : '待应用 ' + edited.length + ' 项');
     $('cancel').disabled = busy;
-    $('apply').disabled = disabled || !!conflict;
+    $('apply').disabled = disabled || !!conflict || unavailable();
     $('choose').disabled = $('manager').disabled = !connected || busy || capturePending;
-    $('launch').disabled = disabled;
-    $('reset').disabled = disabled || (!editingBase && !state.env?.active && !state.config.gps.fallback && !channels.some(ch => state.config[ch.id].on));
+    $('launch').disabled = disabled || !canObserve();
+    $('refresh-scope').disabled = !connected || busy || capturePending || !!editingBase;
+    $('reset').disabled = disabled || (editing() ? !!editingBase || state.profile.mode === 'follow' :
+      (profiles() && !!editingBase) || (!editingBase && !state.env?.active && !state.config.gps.fallback && !channels.some(ch => state.config[ch.id].on)));
+    if (profiles()) {
+      $('profile-select').disabled = $('profile-current').disabled = disabled || !!editingBase;
+      $('profile-reset-all').disabled = disabled || !!editingBase || unavailable();
+    }
     updateEnvironment();
+  }
+  let profileSignature;
+  function profileMode(item) {
+    if (item?.mode === 'snapshot') return '独立快照 ' + slotName(item.slot || state.env.active);
+    return item?.mode === 'location' ? '独立定位' : '跟随共享';
+  }
+  function renderProfiles() {
+    $('profiles').hidden = $('channel-source').hidden = !profiles();
+    if (!profiles()) return;
+    const current = editing(), visible = canObserve(), rows = bindings();
+    const options = $('profile-select');
+    const packages = new Set(scopePackages(state));
+    const labels = new Map(rows.map(item => [item.pkg,profileMode(item)]));
+    const signature = JSON.stringify([scopePackages(state),state.scopeLabels,rows,current,state.pkg,state.label]);
+    if (signature !== profileSignature) {
+      const list = document.createDocumentFragment();
+      const add = (pkg,label) => {
+        const option = make('option','',label);
+        option.value = pkg;
+        list.append(option);
+      };
+      add('','共享配置');
+      for (const pkg of new Set([...packages,...labels.keys(),current])) {
+        if (!pkg) continue;
+        const mode = packages.has(pkg) ? labels.get(pkg) || '跟随共享' : '作用域外 · 仅可恢复';
+        const name = state.scopeLabels?.[pkg] || (pkg === state.pkg && state.label);
+        const title = name && name !== pkg ? name + ' · ' + pkg : pkg;
+        add(pkg,mode + ' · ' + title);
+      }
+      options.replaceChildren(list);
+      profileSignature = signature;
+    }
+    if (options.value !== current) options.value = current;
+    const snapshot = state.profile.mode === 'snapshot';
+    show($('profile-mode'),current ? profileMode(state.profile) : '共享 · ' + rows.length + ' 个应用有独立配置');
+    show($('profile-hint'),!current ? '默认应用共享配置。独立定位只替换位置，已绑定独立快照的应用用自己的快照。' :
+      unavailable() ? '当前不在可用作用域内，只能点「恢复跟随」移除独立配置。' :
+      (snapshot ? '编辑定位或地图选点会保留独立快照中的其他项目。' :
+        '编辑定位或地图选点只改这个应用，其他项目跟随共享。') + '在下方应用快照可单独绑定。');
+    $('profile-current').hidden = !current && !visible;
+    show($('profile-current'),visible && current !== state.pkg ? '编辑正在查看的应用' : '编辑共享配置');
+    show($('channel-source'),'正在编辑 · ' + (state.scopeLabels?.[current] || current || '共享配置') + '　读数来自 · ' +
+      (visible ? state.label || state.pkg : '暂无应用'));
+  }
+  function renderScope() {
+    const sharing = shared(), selected = canObserve();
+    const supported = typeof state.scopeMode === 'boolean';
+    const mode = sharing ? '查看读数' : '目标应用';
+    const reset = profiles() ? (editing() ? '恢复跟随' : '恢复共享') : sharing ? '恢复全部应用' : '全部恢复';
+    $('target').setAttribute('aria-label',mode);
+    show($('target-title'),profiles() && selected ? mode + ' · ' + profileMode(bindings().find(row => row.pkg === state.pkg)) : mode);
+    show($('choose-label'),sharing ? '切换查看' : '切换');
+    show($('reset-label'),reset);
+    show($('env-reset-label'),reset);
+    show($('apply'),profiles() ? (editing() ? '保存独立定位' : '保存共享配置') : sharing ? '应用到全部' : '应用更改');
+    $('scope-bar').hidden = !supported;
+    show($('scope-summary'),sharing ? scopeSummary() : '单应用模式');
+    $('scope-summary').classList.toggle('inactive',!sharing || paused());
+    $('scope-error').hidden = !supported || !state.scopeError;
+    show($('scope-error'),state.scopeError || '');
+    const sharedHint = profiles() ? '切换查看只改变读数来源。要改某个应用，请在下方选择编辑对象。' :
+      '切换查看只改变读数来源。修改通道、应用快照和恢复都会影响作用域内的全部应用。';
+    show($('scope-text'),paused() ? '仍可编辑共享配置。服务恢复后请刷新作用域，再查看应用读数。' : sharing ?
+      (scopePackages(state).length ? sharedHint : '暂无可查看的应用。请在 LSPosed 中勾选应用，再点「刷新作用域」。当前配置会保留。') :
+      state.online ? '已连接目标进程。信号通道显示应用最近读取的原始值和返回值。' : scopeHint);
+    show($('scope-instructions'),sharing ? '调整后点「刷新作用域」，彻底关闭并重开刚勾选的应用，再查看读数。' :
+      '彻底关闭并重开目标应用，再回到这里查看读数。');
+    show($('scope-behavior'),sharing ? sharedHint : '当前仅修改一个应用。切换时，上一个应用会恢复原值。');
+    show($('picker-title'),sharing ? '选择要查看的应用' : '选择目标应用');
+    show($('picker-hint'),profiles() ? '只切换读数来源，编辑对象和各应用的配置都不变。' :
+      sharing ? '只列出作用域内的应用。选择后仅切换读数来源，所有应用继续使用当前配置。' :
+      '切换后，原应用将恢复真实数据。新应用仍需加入 LSPosed 作用域。');
+    show($('label'),selected ? state.label || state.pkg :
+      sharing && !scopePackages(state).length ? '暂无应用' : '请先选择应用');
+    show($('pkg'),selected ? state.pkg : '');
+    show($('online'),!selected ? '暂无读数' : state.online ? '已连接' : '未连接');
+    $('online').classList.toggle('active',selected && !!state.online);
+    show($('last'),selected ? brief(state.ageMs) : '');
+    renderProfiles();
   }
   function render(data,replace) {
     if (!data.config || !channels.every(ch => data.config[ch.id])) throw new Error('配置数据不完整');
     const targetChanged = state && data.pkg !== state.pkg;
-    const update = replace || !state || targetChanged || (!editingBase && data.revision !== state.revision);
-    if (targetChanged && editingBase && !replace) notify('目标应用已在另一端切换，旧草稿已取消');
-    if (!state || targetChanged) {
-      $('capture-public-ip').checked = false;
-      for (const key of ['full',...Object.keys(replayFields)]) {
-        const option = $('replay-' + key);
-        option.checked = option.defaultChecked;
-      }
-    }
+    const editorChanged = state && (editing() !== editing(data) || profiles() !== profiles(data));
+    const observerChanged = targetChanged && !editorChanged && shared() && data.scopeMode === true;
+    const scopeChanged = state && (data.scopeMode !== state.scopeMode ||
+      JSON.stringify(scopePackages(data)) !== JSON.stringify(scopePackages(state)));
+    // An observer switch leaves the shared configuration and unsaved field edits intact.
+    if (observerChanged && editingBase && editing(editingBase) === editing(data) && !scopeChanged && editingBase.revision === state.revision &&
+        JSON.stringify(data.config) === JSON.stringify(editingBase.config)) editingBase = data;
+    const update = !((observerChanged || editorChanged) && editingBase) &&
+      (replace || !state || targetChanged || editorChanged || (!editingBase && data.revision !== state.revision));
+    if (editorChanged && editingBase) notify('编辑对象已在另一端切换，请撤销旧草稿后再修改。');
+    else if (targetChanged && !observerChanged && editingBase && !replace) notify('目标应用已在另一端切换，旧草稿已取消');
+    if (!state || targetChanged || editorChanged) $('capture-public-ip').checked = false;
+    // Live polling must not overwrite the pending choices. A new target or a
+    // different active snapshot must not inherit a previous advanced opt-in.
+    if (!state || scopeChanged || editorChanged || (targetChanged && !observerChanged) || data.env?.replayVersion !== state.env?.replayVersion ||
+        data.env?.active !== state.env?.active || (data.env?.active && data.revision !== state.revision && !observerChanged)) resetReplay();
     state = data;
     connected = true;
     if (update) resetFields();
     $('warning').hidden = true;
     $('sync').className = 'ok';
     show($('sync'),'同步 ' + new Date().toTimeString().slice(0,8));
-    show($('label'),data.label || data.pkg || '请先选择应用');
-    show($('pkg'),data.pkg || '');
-    show($('online'),data.online ? '已连接' : '未连接');
-    $('online').classList.toggle('active',data.online);
-    show($('last'), brief(data.ageMs));
-    show($('scope-text'),data.online ? '已连接目标进程。以下显示它最近一次读取时的原始值和返回值。' : scopeHint);
+    renderScope();
+    if (editorChanged && envPanel.open) {
+      if (detailPanel.open) detailPanel.close();
+      envPanel.close();
+      notify('编辑对象已变化，请重新核对快照。');
+    }
+    if ((scopeChanged || editorChanged) && (picker.open || confirm.open)) {
+      if (confirm.open) confirm.close();
+      if (picker.open) picker.close();
+      notify('作用域或编辑对象已变化，请重新选择。');
+    } else if (picker.open && targetChanged && !$('search').disabled) appList();
     for (const ch of channels) {
-      if (targetChanged) expand(ch,false);
-      const reading = data.readings?.[ch.id];
+      if (editorChanged || (targetChanged && !observerChanged)) expand(ch,false);
+      const reading = canObserve() && data.readings?.[ch.id];
       const found = !!(reading?.raw || reading?.out);
       show(ch.get('.age'),found ? brief(reading.ageMs) || '最近读取' : '等待读取');
       show(ch.get('.raw'),reading?.raw || '—');
@@ -325,6 +436,11 @@
   }
   async function command(payload) {
     if (busy || !connected) return false;
+    if (profiles()) {
+      if (unavailable() && !['follow','editProfile','refreshScope','select','launch','manager','captureCancel'].includes(payload.op)) return false;
+      if (payload.editPkg === undefined) payload = {...payload,editPkg:editing()};
+      if (payload.op !== 'editProfile' && payload.editPkg !== editing()) return false;
+    }
     // A public IP lookup is one-shot. Only the phone performs the optional request.
     if (payload.op === 'capture' && payload.publicIp) $('capture-public-ip').checked = false;
     generation++;
@@ -339,20 +455,31 @@
       // Only the initiating page owns this pause. Polling state on a second
       // panel must never start (or cancel) someone else's capture.
       if (payload.op === 'capture' && !payload.captureId && result.capturePause?.captureId && !result.env.capturing) {
-        ownPause = {captureId:result.capturePause.captureId,pkg:result.pkg,revision:result.revision};
+        ownPause = {captureId:result.capturePause.captureId,pkg:result.pkg,revision:result.revision,editPkg:payload.editPkg};
       }
       render(result,true);
       if (payload.op === 'mark') notify(state.mockMarker !== false ?
         '模拟位置标记已开启，后续模拟数据会带标记' : '模拟位置标记已关闭，后续模拟数据不再带标记');
-      if (payload.op === 'store') envMessage('已保存至槽位 ' + payload.slot + '，点「应用」切换到此快照');
+      if (payload.op === 'store') envMessage('已保存至槽位 ' + payload.slot + '，点「' + (editing() ? '绑定' : '应用') + '」使用此快照');
       if (payload.op === 'delete') envMessage('已删除槽位 ' + payload.slot + ' 的快照');
       if (payload.op === 'captureCancel') envMessage('已取消采集并恢复位置模拟');
       if (payload.op === 'discard') envMessage('已丢弃本次采集结果');
-      if (payload.op === 'activate' || payload.op === 'reset') envPanel.close();
-      if (payload.op === 'activate') notify('已切换至槽位 ' + payload.slot + '，下次读取生效');
-      if (payload.op === 'reset') notify('已恢复全部通道，下次读取将返回原值');
-      if (payload.op === 'apply') notify(state.online ? '已保存，下次读取生效' : '已保存，等待目标应用连接');
-      if (payload.op === 'select') notify('已切换应用，请确认 LSPosed 作用域');
+      if (['activate','reset','follow','resetAll'].includes(payload.op)) envPanel.close();
+      if (payload.op === 'activate') {
+        resetReplay();
+        const count = groupedReplay() ? replayKeys.filter(k => state.env.replay[k]).length : 0;
+        notify('已应用快照 ' + slotName(payload.slot) + (count ? ' · 已配置 ' + count + ' 项' : '') +
+          (paused() ? ' · 暂停分发' : editing() ? ' · 仅此应用' : profiles() ? ' · 共享配置' :
+            shared() ? ' · 作用域共享' : state.online ? '' : ' · 等待目标应用连接'));
+      }
+      if (payload.op === 'reset') notify(profiles() ? '已恢复共享配置，保留各应用的独立设置' :
+        shared() ? '已恢复作用域内全部应用的通道' : '已恢复全部通道，下次读取将返回原值');
+      if (payload.op === 'follow') notify('已移除独立配置，恢复跟随共享');
+      if (payload.op === 'resetAll') notify('已恢复全部配置，快照存档已保留');
+      if (payload.op === 'apply') notify(editing() ? '已保存此应用的独立定位' : paused() ? '已保存共享配置，暂不分发' :
+        shared() ? '已保存共享配置' : state.online ? '已保存，下次读取生效' : '已保存，等待目标应用连接');
+      if (payload.op === 'select') notify(shared() ? '已切换读数来源，配置不变' : '已切换应用，请确认 LSPosed 作用域');
+      if (payload.op === 'refreshScope') notify(state.scopeError || (shared() ? scopeSummary() : '暂未共享，请检查 LSPosed 作用域'));
       return true;
     } catch (err) {
       if (envPanel.open) envMessage(err.message,true);
@@ -366,8 +493,13 @@
   }
   $('cancel').onclick = () => { resetFields(); updateDraft(); };
   $('apply').onclick = () => {
+    if ($('apply').disabled || !editingBase || editing(editingBase) !== editing()) return;
     const config = {};
     for (const ch of channels) {
+      if (channelLocked(ch)) {
+        config[ch.id] = state.config[ch.id];
+        continue;
+      }
       config[ch.id] = {on:ch.on};
       for (const field of ch.fields) {
         config[ch.id][field[0]] = validate(ch,field);
@@ -382,8 +514,24 @@
     }
     command({op:'apply',pkg:state.pkg,revision:state.revision,config});
   };
-  $('reset').onclick = () => command({op:'reset',pkg:state.pkg,revision:state.revision});
+  function editProfile(pkg) {
+    $('profile-select').value = editing();
+    if (!profiles() || $('profile-select').disabled || editing() === pkg) return;
+    if (pkg && !scopePackages(state).includes(pkg) && !bindings().some(row => row.pkg === pkg)) return;
+    return command({op:'editProfile',pkg:state.pkg,revision:state.revision,editPkg:pkg,expectedEditPkg:editing()});
+  }
+  $('profile-select').onchange = () => editProfile($('profile-select').value);
+  $('profile-current').onclick = () => editProfile(canObserve() && editing() !== state.pkg ? state.pkg : '');
+  $('profile-reset-all').onclick = () => {
+    if (!profiles() || $('profile-reset-all').disabled) return;
+    envRequest('resetAll',{},{
+      title:'恢复全部配置？',action:'恢复全部',
+      reason:'将关闭共享模拟，并移除全部 ' + bindings().length + ' 个应用的独立定位和快照绑定。已保存的快照不会删除。'
+    });
+  };
+  $('reset').onclick = () => command({op:editing() ? 'follow' : 'reset',pkg:state.pkg,revision:state.revision});
   $('launch').onclick = () => command({op:'launch',pkg:state.pkg});
+  $('refresh-scope').onclick = () => command({op:'refreshScope',pkg:state.pkg,revision:state.revision});
   $('location-settings').onclick = () => {
     if (!window.Signal) return notify('请在手机上打开信号台，点右上角的「定位设置」。');
     try { window.Signal.openLocationSettings(); }
@@ -416,11 +564,41 @@
     return d.getFullYear() + '-' + slotName(d.getMonth()+1) + '-' + slotName(d.getDate()) +
       ' ' + slotName(d.getHours()) + ':' + slotName(d.getMinutes());
   };
-  const replayFields = {cells:'基站',transport:'网络类型和状态',ip:'本机 IP',
-    publicIp:'公网 IP',dns:'DNS',link:'接口、MTU、网关和路由'};
-  const extendedReplay = () => typeof state.env?.replay?.full === 'boolean';
-  const replayKeys = () => extendedReplay() ? Object.keys(replayFields) : ['cells','transport','ip'];
-  const isProbe = () => state.pkg === 'top.kyarurat.signalprobe';
+  const replayFields = {gps:'定位',connection:'WLAN 连接',wifi:'周边 WLAN',ble:'蓝牙',cells:'基站',
+    operator:'运营商',transport:'网络类型',metered:'计费状态',ip:'本机 IP'};
+  const replayKeys = Object.keys(replayFields);
+  const groupedReplay = () => state.env?.replayVersion === 2 && !!state.env.replay;
+  const replayNames = keys => keys.map(k => replayFields[k]).join('、');
+  const recorded = (slot,key) => !!slot[({operator:'hasOperator',transport:'hasTransport',
+    metered:'hasMetered',ip:'hasIp'})[key] || key];
+  function resetReplay() {
+    for (const key of replayKeys) {
+      const option = $('replay-' + key);
+      option.checked = option.defaultChecked;
+    }
+  }
+  function activeSummary(slot) {
+    const enabled = replayKeys.filter(key => state.env.replay[key]);
+    const missing = replayKeys.filter(key => !recorded(slot,key));
+    return '已配置 · ' + (replayNames(enabled) || '无') +
+      (missing.length ? '\n未采到 · ' + replayNames(missing) : '');
+  }
+  function updatePlans(env,locked) {
+    const selected = replayKeys.filter(key => $('replay-' + key).checked);
+    for (const slot of env.slots) {
+      const plan = $('slot-plan-' + slot.slot);
+      plan.hidden = !groupedReplay();
+      if (plan.hidden) continue;
+      const available = selected.filter(key => recorded(slot,key));
+      const missing = selected.filter(key => !recorded(slot,key));
+      const use = $('slot-use-' + slot.slot);
+      use.disabled = locked || !available.length;
+      plan.classList.toggle('empty',!available.length);
+      show(plan,!selected.length ? '请先勾选要模拟的项目。' :
+        (!available.length ? '未采到勾选的项目，请更换选择或快照。' :
+          '本次可用 · ' + replayNames(available) + (missing.length ? '\n未采到 · ' + replayNames(missing) : '')));
+    }
+  }
   const networkNames = {WIFI:'WLAN',CELLULAR:'移动网络',ETHERNET:'以太网',BLUETOOTH:'蓝牙',VPN:'VPN',USB:'USB',
     WIFI_AWARE:'WLAN 感知',LOWPAN:'低功耗网络',SATELLITE:'卫星网络'};
   function cellSummary(count,status) {
@@ -441,6 +619,8 @@
       item.wifi + ' 个热点', item.ble + ' 个 BLE'].join(' · ');
     // Legacy slots have no network summary. Never infer that they were offline.
     const details = [cellSummary(item.cells,item.cellStatus),networkSummary(item)].filter(Boolean);
+    if (item.hasOperator) details.push('已存运营商');
+    if (item.hasMetered) details.push('已存计费状态');
     if (item.hasIp) details.push('已存本机 IP');
     if (item.hasDns) details.push('已存 DNS');
     if (item.hasLink) details.push('已存链路信息');
@@ -486,29 +666,24 @@
   }
   function updateSignals(slot) {
     refreshLive();
-    const flags = slot && isProbe() && state.env.replay;
-    const keys = replayKeys();
-    const enabled = keys.filter(key => flags?.[key]);
+    const flags = slot && groupedReplay() && state.env.replay;
+    const enabled = replayKeys.filter(key => flags?.[key]);
     for (const key of ['cells','network']) {
-      const active = key === 'cells' ? enabled.includes('cells') : enabled.some(k => k !== 'cells');
+      const active = key === 'cells' ? flags?.cells || flags?.operator :
+        flags?.transport || flags?.metered || flags?.ip;
       const mode = $(key + '-mode');
-      show(mode,active ? '探针回放' : flags?.full ? '无记录' : '只读');
-      mode.classList.toggle('playing',active);
+      show(mode,active ? '已配置' : '对照');
+      mode.classList.toggle('playing',!!active);
     }
     show($('active-cells'),slot ? cellSummary(slot.cells,slot.cellStatus) || '无记录' : '未应用');
     show($('active-network'),slot ? networkSummary(slot) || '无记录' : '未应用');
     $('live-details').disabled = $('active-details').disabled = !connected;
     $('active-details').hidden = !slot;
     if (slot) show($('active-details'),'快照 ' + slotName(slot.slot) + ' · 查看详情');
-    const names = list => list.map(k => replayFields[k]).join('、');
-    const disabled = keys.filter(key => !enabled.includes(key));
-    show($('snapshot-modes-title'),!isProbe() ? '基站和网络仅供查看' :
-      enabled.length ? (flags.full ? '完整回放' : '探针回放') + ' · ' + enabled.length + ' 项基站和网络读数' :
-      flags?.full ? '完整回放 · 没有基站和网络读数' : '基站和网络未回放');
-    show($('snapshot-modes-text'),!isProbe() ? '只有选择同签名的信号探针并应用快照，才能回放基站和网络。' :
-      (enabled.length ? '探针回放 · ' + names(enabled) + '\n' : '') +
-      (disabled.length ? '只读或未采集 · ' + names(disabled) + '\n' : '') +
-      '在「环境快照」中选择回放项目并应用。手机实际的网络连接不变。');
+    show($('snapshot-modes-title'),flags ? '快照已配置 ' + enabled.length + ' 项' : '快照模拟说明');
+    show($('snapshot-modes-text'),!groupedReplay() ? '升级手机端信号台后，可按组选择模拟项目。' :
+      (flags ? activeSummary(slot) + '\n' : '点「环境快照」选择模拟项目，再应用快照。\n') +
+      '上面显示的是本机与快照的原始读数。实际结果取决于目标应用读取的接口和权限。DNS、路由等网络连接参数仅供查看。');
   }
 
   const labels = {
@@ -558,8 +733,13 @@
         detailGroup('蓝牙 BLE',null,data.ble));
     }
     const {items,...radio} = data.cells || {};
-    parts.append(detailGroup('基站',data.cells && radio,items));
-    const net = detailGroup('网络',data.network);
+    parts.append(detailGroup('基站与运营商',data.cells && radio,items));
+    const advanced = {}, readonly = {};
+    for (const [key,value] of Object.entries(data.network || {})) {
+      (['transports','metered','addresses'].includes(key) ? advanced : readonly)[key] = value;
+    }
+    parts.append(detailGroup('高级环境 · 网络读数',Object.keys(advanced).length ? advanced : null));
+    const net = detailGroup('网络连接参数 · 只读',Object.keys(readonly).length ? readonly : null);
     if (data.network && !data.network.publicIpStatus && !data.network.publicIp)
       net.append(make('p','env-tip',slot === -1 ? '实时读数不查询公网 IP。' : '未记录公网 IP。'));
     parts.append(net);
@@ -641,16 +821,19 @@
     const payload = {op,pkg:state.pkg,revision:state.revision,...fields};
     if (op === 'capture' && state.env.draft) payload.replaceCaptureId = state.env.draft.captureId;
     if (op === 'capture' && state.env.replay) payload.publicIp = $('capture-public-ip').checked;
-    if (op === 'activate' && state.env.replay && isProbe()) {
-      const full = extendedReplay() && $('replay-full').checked;
-      payload.replay = extendedReplay() ? {full} : {};
-      for (const key of replayKeys()) payload.replay[key] = full || $('replay-' + key).checked;
+    if (op === 'activate' && groupedReplay()) {
+      payload.replay = {version:2};
+      for (const key of replayKeys) payload.replay[key] = $('replay-' + key).checked;
+    } else if (op === 'activate' && state.env.replay && state.pkg === 'top.kyarurat.signalprobe') {
+      // An older controller would enable network replay by default on the probe.
+      payload.replay = {cells:false,transport:false,ip:false};
     }
     if (!prompt) {
       $('env-message').hidden = true;
       return command(payload);
     }
-    const original = JSON.stringify([state.env.slots,state.env.draft]);
+    const confirmationState = () => JSON.stringify([state.scopeMode,scopePackages(state),state.profile,state.env.slots,state.env.draft]);
+    const original = confirmationState();
     $('confirm-title').textContent = prompt.title;
     $('reason').textContent = prompt.reason;
     $('yes').textContent = prompt.action;
@@ -658,7 +841,7 @@
       confirm.close();
       if (busy || !connected || editingBase || state.pkg !== payload.pkg ||
           state.revision !== payload.revision || !state.env || state.env.capturing ||
-          JSON.stringify([state.env.slots,state.env.draft]) !== original) {
+          confirmationState() !== original) {
         envMessage('快照或连接已变化，请检查后重试',true);
         return;
       }
@@ -666,6 +849,21 @@
       command(payload);
     };
     confirm.showModal();
+  }
+  function slotReferences(slot) {
+    if (!profiles()) return '';
+    const refs = [];
+    if (state.profile.sharedSlot === slot) refs.push('共享配置');
+    for (const item of bindings()) {
+      if (item.mode === 'snapshot' && item.slot === slot) refs.push(item.pkg);
+    }
+    return refs.join('、');
+  }
+  function slotWarning(slot) {
+    if (!profiles()) return state.env.active === slot ?
+      '当前正使用此快照，操作会恢复' + (shared() ? '全部共享应用的' : '') + '所有通道。' : '';
+    const used = slotReferences(slot);
+    return used ? '此快照正在用于' + used + '。操作会解除相应绑定。' : '';
   }
   function rebuildSlots(env) {
     const previous = Number(slotBox.value);
@@ -684,17 +882,23 @@
       const row = make('section','slot' + (current ? ' current' : ''));
       const heading = make('div','slot-main');
       heading.append(make('h4','slot-name',slotName(slot) + ' · ' + item.name));
-      if (current) heading.append(make('span','slot-active','使用中'));
+      const inherited = current && editing() && state.profile.mode !== 'snapshot';
+      if (current) heading.append(make('span','slot-active',inherited ? '跟随共享' : '使用中'));
       const buttons = make('div','env-actions');
       const remove = make('button','remove','删除');
+      remove.id = 'slot-delete-' + slot;
       remove.setAttribute('aria-label','删除槽位 ' + slot + ' 的快照');
       remove.onclick = () => envRequest('delete',{slot},{
         title:'删除已保存的快照？', action:'删除',
         reason:'将删除槽位 ' + slot + ' 的“' + item.name + '”。' +
-          (current ? '当前正使用此快照，删除会恢复所有通道。' : '') + '删除后无法恢复。'
+          slotWarning(slot) + '删除后无法恢复。'
       });
-      const use = make('button','use',current ? '重新应用' : '应用');
+      const use = make('button','use',editing() ? (current && !inherited ? '重新绑定' : '绑定') :
+        current ? '重新应用' : '应用');
       use.id = 'slot-use-' + slot;
+      const plan = make('p','slot-plan');
+      plan.id = 'slot-plan-' + slot;
+      use.setAttribute('aria-describedby',plan.id);
       use.setAttribute('aria-label',use.textContent + '槽位 ' + slot + ' 的快照');
       use.onclick = () => envRequest('activate',{slot});
       const view = make('button','view','查看详情');
@@ -704,8 +908,10 @@
       view.setAttribute('aria-controls','snapshot-details');
       view.onclick = () => openDetails(slot);
       buttons.append(remove,view,use);
-      row.append(heading,make('p','slot-date','保存于 ' + envTime(item.savedAt)),
-        make('p','slot-desc',envDetails(item)),buttons);
+      row.append(heading,make('p','slot-date','保存于 ' + envTime(item.savedAt)));
+      const refs = slotReferences(slot);
+      if (refs) row.append(make('p','slot-ref env-tip','绑定中 · ' + refs));
+      row.append(make('p','slot-desc',envDetails(item)),plan,buttons);
       rows.append(row);
     }
     if (!env.slots.length) rows.append(make('p','env-empty','还没有快照，最多可保存 10 组。'));
@@ -729,7 +935,8 @@
     const preparing = !!pendingPause && !env.capturing;
     const captureActive = env.capturing || preparing;
     if (!preparing || ownPause?.captureId !== pendingPause.captureId ||
-        ownPause?.pkg !== state.pkg || ownPause?.revision !== state.revision) {
+        ownPause?.pkg !== state.pkg || ownPause?.revision !== state.revision ||
+        ownPause?.editPkg !== (profiles() ? editing() : undefined)) {
       ownPause = null;
       pauseSent = false;
     }
@@ -739,9 +946,13 @@
       active ? '使用中 · ' + active : '采集定位、周边信号和网络状态');
     for (const ch of channels) {
       let description = ch.description;
-      if (state.config.wifiList && ch.id === 'wifi') {
-        description = (slot?.connection ? '已固定连接信息。' : '未记录连接信息，保留实际连接。') +
-          (slot?.wifi ? '非空扫描列表会替换成记录的 ' + slot.wifi + ' 个热点。' : '未记录热点，保留实际扫描结果。') +
+      if (editing() && ch.id !== 'gps') {
+        description = (state.profile.mode === 'snapshot' ? '当前使用独立快照的设置。' : '当前跟随共享配置。') +
+          '手动修改无线参数请切回共享配置，或给此应用绑定其他快照。';
+      } else if (state.config.wifiList && ch.id === 'wifi') {
+        const selection = groupedReplay() ? env.replay : slot;
+        description = (selection?.connection ? '使用快照中的 WLAN 连接信息。' : '保留实际连接信息。') +
+          (selection?.wifi && slot?.wifi ? '非空扫描列表会替换成记录的 ' + slot.wifi + ' 个热点。' : '保留实际扫描结果。') +
           '编辑此通道会退出固定列表。';
       } else if (state.config.bleList && ch.id === 'ble') {
         description = '将收到的广播映射到记录的 ' + slot?.ble + ' 个设备。下方显示首个设备，编辑后退出固定列表。';
@@ -756,46 +967,43 @@
     }
     const message = !connected ? '连接中断，恢复后可继续。' :
       editingBase ? '有未应用的通道更改。请先关闭此窗口，应用或撤销更改。' :
-      !state.pkg ? '请先选择目标应用。' : '';
+      unavailable() ? '此应用当前不在可用作用域内，请关闭窗口后恢复跟随或切换编辑对象。' :
+      !shared() && !state.pkg ? '请先选择目标应用。' : '';
     $('env-block').hidden = !message;
     show($('env-block'),message);
     if (!message && preparing && !pauseSent) envMessage(ownPause || !pendingPause.captureId ?
       pendingPause.message || '正在暂停位置模拟，等待环境恢复…' : '另一端正在准备采集，请稍候。');
     else if (!message && env.capturing) $('env-message').hidden = true;
-    show($('env-target'),'目标应用 · ' + (state.label || state.pkg) + (active ? '　使用中 · ' + active : ''));
+    const target = profiles() ? (editing() ? '编辑 · ' + editing() + '。绑定的快照只用于这个应用。' :
+      '编辑 · 共享配置。应用快照不会替换其他应用的独立设置。') :
+      shared() ? scopeSummary() + '。应用快照或恢复会影响全部共享应用。' : '目标应用 · ' + (state.label || state.pkg || '未选择');
+    show($('env-target'),target + (active ? '　使用中 · ' + active : ''));
+    show($('store-hint'),'采集结果暂存 5 分钟。保存后，点「' + (editing() ? '绑定' : '应用') + '」切换快照。');
+    show($('env-edit-hint'),editing() ? '快照存档全局共用。绑定后仍可单独修改定位，其他项目继续使用这份快照。' :
+      '修改定位参数可保留固定的无线列表。修改 WLAN 或蓝牙参数后，对应通道会退出固定列表。');
+    show($('replay-hint'),editing() ? '勾选后点「绑定」，会替换该应用此前的独立配置。未勾选或未采到的项目保留真实读数。' :
+      '选好项目后，点下方快照的「应用」。重新应用会替换原来的选择，未勾选或未采到的项目保留真实读数。');
     const locked = !!message || busy || env.capturing || !!pendingPause;
     $('capture').disabled = locked || state.captureProtocol !== 2;
-    $('public-ip-option').hidden = $('network-privacy').hidden = !env.replay;
-    show($('public-ip-hint'),'勾选后，手机会访问 api64.ipify.org 查询出口 IP。' +
-      (extendedReplay() ? '仅信号探针可回放此读数。' : '结果只供对照，不参与回放。'));
+    $('public-ip-option').hidden = !env.replay;
     $('capture-public-ip').disabled = $('capture').disabled;
-    $('probe-replay').hidden = !env.replay || !isProbe();
-    if (!$('probe-replay').hidden) {
-      const keys = replayKeys();
-      const extended = extendedReplay();
-      $('replay-all').hidden = !extended;
-      $('replay-full').disabled = locked;
-      $('replay-custom').hidden = extended && $('replay-full').checked;
-      show($('transport-label'),extended ? '网络类型、连接状态、验证和计费' : '网络类型');
-      for (const key of ['publicIp','dns','link']) $(key + '-option').hidden = !extended;
-      for (const key of keys) $('replay-' + key).disabled = locked;
-      const enabled = keys.filter(key => env.replay[key]).map(key => replayFields[key]);
-      $('replay-active').hidden = !env.active;
-      show($('replay-active'),(env.replay.full ? '完整回放 · ' : '') +
-        (enabled.length ? '正在回放 · ' + enabled.join('、') :
-          env.replay.full ? '快照中没有基站和网络读数，不补入实时值' : '基站和网络均使用实时读数'));
-    }
+    $('replay-legacy').hidden = groupedReplay();
+    $('replay-options').hidden = !groupedReplay();
+    $('replay-active').hidden = !slot || !groupedReplay();
+    show($('replay-active'),$('replay-active').hidden ? '' : activeSummary(slot));
+    for (const key of replayKeys) $('replay-' + key).disabled = locked || !groupedReplay();
     $('env-cancel-capture').hidden = !ownPause;
     $('env-cancel-capture').disabled = busy || !connected || !!editingBase;
     show($('capture-text'),state.captureProtocol !== 2 ? '请先升级手机端信号台' :
       env.capturing ? '正在采集，请查看手机…' : preparing ? '正在等待环境恢复…' : env.draft ? '重新采集' : '采集当前环境');
     show($('saved-title'),'已保存的快照 (' + env.slots.length + '/10)');
-    const signature = JSON.stringify([env.slots,env.active]);
+    const signature = JSON.stringify([env.slots,env.active,editing(),state.profile?.mode,state.profile?.sharedSlot,bindings()]);
     if (slotSignature !== signature) {
       rebuildSlots(env);
       slotSignature = signature;
     }
     for (const button of $('env-slots').querySelectorAll('button')) button.disabled = button.className === 'view' ? !connected : locked;
+    updatePlans(env,locked);
     $('draft-details').disabled = !connected;
     $('env-reset').disabled = locked || $('reset').disabled;
     const draft = env.draft;
@@ -838,23 +1046,24 @@
     show($('store'),existing ? '覆盖保存' : '保存');
   }
   $('env-open').onclick = () => {
+    resetReplay();
     $('env-message').hidden = true;
     envPanel.showModal();
     $('env-scroll').scrollTop = 0;
     updateEnvironment();
   };
   $('env-close').onclick = () => envPanel.close();
-  $('replay-full').onchange = updateEnvironment;
+  for (const key of replayKeys) $('replay-' + key).onchange = updateEnvironment;
   envPanel.addEventListener('close',() => {
     $('capture-public-ip').checked = false;
     cancelPendingPause();
   });
   $('capture').onclick = () => {
     const draftNote = state.env.draft ? '上次未保存的采集结果会被替换。已保存的快照不受影响。' : '';
-    if (state.config.gps.on) {
+    if (state.config.gps.on || state.profile?.anyGps) {
       envRequest('capture',{pause:true},{
         title:'暂停位置模拟并采集？', action:'暂停并采集',
-        reason:'信号台会临时停用定位修改，等待几秒再采集。等待时关闭窗口会取消采集。采集完成、取消或超时后会自动恢复当前定位设置。'+draftNote
+        reason:'信号台会临时停用' + (shared() ? '全部应用的' : '') + '定位修改，等待几秒再采集。等待时关闭窗口会取消采集。采集完成、取消或超时后会自动恢复当前定位设置。'+draftNote
       });
     } else envRequest('capture',{},draftNote ? {
       title:'重新采集当前环境？',action:'重新采集',reason:draftNote
@@ -872,7 +1081,7 @@
       title:'丢弃这次采集结果？',action:'丢弃',reason:'丢弃后需要重新采集。已保存的快照不受影响。'
     });
   };
-  $('env-reset').onclick = () => envRequest('reset');
+  $('env-reset').onclick = () => envRequest(editing() ? 'follow' : 'reset');
   slotBox.onchange = showStoreAction;
   $('store').onclick = () => {
     const name = $('env-name').value.trim(), slot = Number(slotBox.value);
@@ -887,14 +1096,23 @@
     envRequest('store',{slot,name,capturedAt:draftStamp},existing ? {
       title:'覆盖已保存的快照？',action:'覆盖保存',
       reason:'槽位 ' + slot + ' 的“' + existing.name + '”将被“' + name + '”替换。' +
-        (state.env.active===slot ? '覆盖当前快照将恢复所有通道。' : '') + '保存后需要点「应用」才能切换。'
+        slotWarning(slot) + '保存后需要点「' + (editing() ? '绑定' : '应用') + '」才能切换。'
     } : null);
   };
 
   function selectApp(app) {
+    if (!picker.open || busy || !connected || state.capturePause?.active || state.env?.capturing) return;
     if (app.pkg === state.pkg) return picker.close();
+    if (shared()) {
+      if (!scopePackages(state).includes(app.pkg)) return;
+      picker.close();
+      return command({op:'select',pkg:app.pkg,scopeMode:true,revision:state.revision});
+    }
+    const previous = state;
     const select = () => {
       picker.close();
+      if (shared() || previous.revision !== state.revision || previous.pkg !== state.pkg)
+        return notify('应用或配置已变化，请重新选择。');
       command({op:'select',pkg:app.pkg});
     };
     if (!editingBase && !state.env?.active && !state.config.gps.fallback && !channels.some(ch => state.config[ch.id].on)) return select();
@@ -907,7 +1125,9 @@
   function appList() {
     const query = $('search').value.trim().toLowerCase();
     const rows = document.createDocumentFragment();
-    for (const app of apps) {
+    const labels = new Map(apps.map(app => [app.pkg,app]));
+    const choices = shared() ? scopePackages(state).map(pkg => labels.get(pkg) || {pkg}) : apps;
+    for (const app of choices) {
       if (!(app.pkg + ' ' + app.label).toLowerCase().includes(query)) continue;
       const row = make('button','');
       const title = app.label || app.pkg;
@@ -923,21 +1143,29 @@
       row.onclick = () => selectApp(app);
       rows.append(row);
     }
-    if (!rows.childElementCount) rows.append(make('p','','没有找到匹配的应用'));
+    if (!rows.childElementCount) rows.append(make('p','',paused() ? state.scopeError : shared() && !choices.length ?
+      '暂无可查看的应用。在 LSPosed 中勾选后，请返回首页刷新作用域。' : '没有找到匹配的应用'));
     $('apps').replaceChildren(rows);
     $('apps').scrollTop = 0;
   }
+  let pickerRequest = 0;
   $('choose').onclick = async () => {
+    const current = ++pickerRequest;
     $('search').value = '';
     $('search').disabled = true;
     $('apps').replaceChildren(make('p','','正在获取应用列表…'));
     picker.showModal();
     try {
       const list = await request({op:'apps'});
-      apps = list.apps;
-      $('search').disabled = false;
-      appList();
-    } catch (err) { $('apps').replaceChildren(make('p','',err.message)); }
+      if (!picker.open || current !== pickerRequest) return;
+      apps = list.apps || [];
+    } catch (err) {
+      if (!picker.open || current !== pickerRequest) return;
+      if (!shared()) return $('apps').replaceChildren(make('p','',err.message));
+      apps = [];
+    }
+    $('search').disabled = false;
+    appList();
   };
   $('search').oninput = appList;
   $('close-picker').onclick = () => picker.close();

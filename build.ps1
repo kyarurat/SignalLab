@@ -4,6 +4,7 @@
 param(
     [string] $ToolsDir = (Join-Path $PSScriptRoot '.tools'),
     [string] $DebugKeystore = $env:SIGNALLAB_DEBUG_KEYSTORE,
+    [switch] $Legacy,
     [switch] $PrepareOnly
 )
 
@@ -36,11 +37,11 @@ function Get-VerifiedTool([string] $Url, [string] $Hash) {
     return $file
 }
 
-function Expand-ToolFiles([string] $File, [string] $Prefix, [string[]] $Names) {
+function Expand-ToolFiles([string] $File, [string] $Prefix, [string[]] $Names, [string] $ArchiveDir = $Prefix) {
     $zip = [IO.Compression.ZipFile]::OpenRead($File)
     try {
         foreach ($name in $Names) {
-            $entry = $zip.GetEntry("$Prefix/$name")
+            $entry = if ($ArchiveDir) { $zip.GetEntry("$ArchiveDir/$name") } else { $zip.GetEntry($name) }
             if (!$entry) { throw "Missing $name in $File" }
             $path = Join-Path $tools "$Prefix/$name"
             [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
@@ -56,19 +57,43 @@ function Expand-ToolFiles([string] $File, [string] $Prefix, [string[]] $Names) {
     }
 }
 
+function Get-LibXposedJar([string] $Artifact, [string] $Hash) {
+    $version = '102.0.0'
+    $path = "$Artifact/$version/$Artifact-$version.aar"
+    $aar = Get-VerifiedTool "https://repo.maven.apache.org/maven2/io/github/libxposed/$path" $Hash
+    $folder = "libxposed/$version/$Artifact"
+    Expand-ToolFiles $aar $folder @('classes.jar') ''
+    return Join-Path $tools "$folder/classes.jar"
+}
+
 $jdk = if ($env:JAVA_HOME) { Join-Path $env:JAVA_HOME 'bin' } else { Split-Path (Get-Command javac.exe).Source }
 foreach ($name in @('java', 'javac', 'jar', 'keytool')) {
     if (!(Test-Path -LiteralPath "$jdk\$name.exe")) { throw "JDK 17 is required. Check JAVA_HOME. Missing $jdk\$name.exe" }
 }
 $sdkRepo = 'https://dl.google.com/android/repository'
-$platform = Get-VerifiedTool "$sdkRepo/platform-36_r02.zip" '37607369A28C5B640B3A7998868D45898EBCB777565A0E85F9ACF36F29631D2E'
+$serviceJars = @()
+if ($Legacy) {
+    $flavor = 'legacy'
+    $compileSdk = '36'
+    $platform = Get-VerifiedTool "$sdkRepo/platform-36_r02.zip" '37607369A28C5B640B3A7998868D45898EBCB777565A0E85F9ACF36F29631D2E'
+    $xposedJar = Get-VerifiedTool 'https://api.xposed.info/de/robv/android/xposed/api/82/api-82.jar' 'F48C635F1C7469FDEC0E00AD2EA0B7A6B2F5B55065784A35B7CA3A84615E8E25'
+} else {
+    $flavor = 'modern'
+    # The API 102 AARs declare minCompileSdk=37. App minSdk/targetSdk stay in the manifest.
+    $compileSdk = '37.0'
+    $platform = Get-VerifiedTool "$sdkRepo/platform-37.0_r02.zip" '840B23E827F96E64AEA4C89A1194AAC3DC5F6BAD37EDB231C5C795D890330E8D'
+    $xposedJar = Get-LibXposedJar 'api' '423484A6E1807E7A423C4B88FCD8176D104318259D91791877FED88FE91479D0'
+    $serviceJars = @(
+        Get-LibXposedJar 'service' 'A665E4AF4638924047F5D5CB610553E15BC2C0EA2CE64A27AFB6DEE257FF014C'
+        Get-LibXposedJar 'interface' '4E0B76D6050BE1D3DC0D35525180AD7D9B60A47FD8D8FE1D18C2BDC840BE9DDB'
+    )
+}
 $buildTools = Get-VerifiedTool "$sdkRepo/build-tools_r36_windows.zip" 'AA1095CB14D83E483818A748A2C06FAAEB8E601561B06A356A119A1B2CA280D3'
-Expand-ToolFiles $platform 'android-36' @('android.jar')
+Expand-ToolFiles $platform "android-$compileSdk" @('android.jar')
 Expand-ToolFiles $buildTools 'android-16' @('aapt2.exe', 'lib/d8.jar', 'lib/apksigner.jar',
     'zipalign.exe', 'core-lambda-stubs.jar', 'libwinpthread-1.dll', 'NOTICE.txt')
-$androidJar = Join-Path $tools 'android-36/android.jar'
+$androidJar = Join-Path $tools "android-$compileSdk/android.jar"
 $bt = Join-Path $tools 'android-16'
-$xposedJar = Get-VerifiedTool 'https://api.xposed.info/de/robv/android/xposed/api/82/api-82.jar' 'F48C635F1C7469FDEC0E00AD2EA0B7A6B2F5B55065784A35B7CA3A84615E8E25'
 # The combined Android SDK supplies one copy of the common libraries, assets and native code.
 # Credentials are entered on the phone and never passed to this build.
 $amapVersion = '11.3.100_loc11.3.101_sea9.8.1'
@@ -114,7 +139,27 @@ function Build-SignalApk {
     foreach ($sub in @('generated', 'classes', 'dex')) {
         [void][IO.Directory]::CreateDirectory((Join-Path $work $sub))
     }
-    Write-Host "Building $Name (Android 36, minSdk $minApi)"
+    if (!$Legacy) {
+        # This script does not run Gradle's manifest merger. Use the libxposed
+        # service authority but expose only our sender-checking provider.
+        $app = $xml.SelectSingleNode('/manifest/application')
+        foreach ($node in @($app.SelectNodes('meta-data'))) {
+            if ($node.GetAttribute('android:name') -in 'xposedmodule','xposeddescription','xposedminversion','xposedscope') {
+                [void]$app.RemoveChild($node)
+            }
+        }
+        $android = 'http://schemas.android.com/apk/res/android'
+        [void]$app.SetAttribute('label', $android, '@string/module_name')
+        [void]$app.SetAttribute('description', $android, '@string/module_description')
+        $provider = $xml.CreateElement('provider')
+        [void]$provider.SetAttribute('name', $android, 'top.kyarurat.signallab.ScopeProvider')
+        [void]$provider.SetAttribute('authorities', $android, 'top.kyarurat.signallab.XposedService')
+        [void]$provider.SetAttribute('exported', $android, 'true')
+        [void]$app.AppendChild($provider)
+        $manifest = Join-Path $work 'AndroidManifest.xml'
+        $xml.Save($manifest)
+    }
+    Write-Host "Building $Name ($flavor, Android $compileSdk, minSdk $minApi)"
     $aapt = Join-Path $bt 'aapt2.exe'
     $linkArgs = @('link', '--manifest', $manifest, '-I', $androidJar, '--java', "$work\generated", '-o', "$work\base.apk")
     if (Test-Path -LiteralPath "$sourceDir\res" -PathType Container) {
@@ -123,26 +168,28 @@ function Build-SignalApk {
     }
     Invoke-BuildTool $aapt $linkArgs
 
-    $sources = @(Get-ChildItem -LiteralPath "$sourceDir\src", "$work\generated" -Recurse -File -Filter '*.java' |
+    $sources = @(Get-ChildItem -LiteralPath "$sourceDir\src", "$sourceDir\$flavor", "$work\generated" -Recurse -File -Filter '*.java' |
         Select-Object -ExpandProperty FullName)
     $javacArgs = @('-J-Duser.language=en', '-J-Dfile.encoding=UTF-8', '-encoding', 'UTF-8', '-source', '8', '-target', '8', '-proc:none',
         '-bootclasspath', "$androidJar;$bt\core-lambda-stubs.jar", '-d', "$work\classes")
     $dexArgs = @('-cp', "$bt\lib\d8.jar", 'com.android.tools.r8.D8', '--release', '--min-api', "$minApi",
         '--lib', $androidJar, '--output', "$work\dex")
     # Xposed is supplied by LSPosed at runtime. Never include API stubs in classes.jar.
-    $javacArgs += @('-classpath', "$xposedJar;$amapJar")
+    $javacArgs += @('-classpath', ((@($xposedJar,$amapJar) + $serviceJars) -join ';'))
     $dexArgs += @('--classpath', $xposedJar)
     Invoke-BuildTool "$jdk\javac.exe" ($javacArgs + $sources)
     Invoke-BuildTool "$jdk\jar.exe" @('cf', "$work\classes.jar", '-C', "$work\classes", '.')
-    Invoke-BuildTool "$jdk\java.exe" ($dexArgs + @("$work\classes.jar", $amapJar))
+    Invoke-BuildTool "$jdk\java.exe" ($dexArgs + @("$work\classes.jar", $amapJar) + $serviceJars)
     if (!(Test-Path -LiteralPath "$work\dex\classes.dex")) { throw 'D8 produced no classes.dex' }
     # AAPT2 on Windows can use backslashes for nested assets. jar preserves APK-style slashes.
     Push-Location -LiteralPath $work
     try {
         Invoke-BuildTool "$jdk\jar.exe" @('xf', $amapJar, 'assets/', 'lib/')
-        Copy-Item -LiteralPath "$sourceDir\assets" -Destination $work -Recurse -Force
+        Copy-Item -LiteralPath "$sourceDir\assets\panel" -Destination "$work\assets" -Recurse -Force
+        if ($Legacy) { Copy-Item -LiteralPath "$sourceDir\assets\xposed_init" -Destination "$work\assets" }
     } finally { Pop-Location }
     $packArgs = @('uf', "$work\base.apk", '-C', "$work\dex", '.', '-C', $work, 'assets', '-C', $work, 'lib')
+    if (!$Legacy) { $packArgs += @('-C', "$sourceDir\modern", 'META-INF/xposed') }
     Invoke-BuildTool "$jdk\jar.exe" $packArgs
     Invoke-BuildTool "$bt\zipalign.exe" @('4', "$work\base.apk", "$work\aligned.apk")
     $signer = @('-jar', "$bt\lib\apksigner.jar")
@@ -150,7 +197,7 @@ function Build-SignalApk {
         '--ks-pass', 'pass:android', '--v4-signing-enabled', 'false', '--out', "$work\signed.apk", "$work\aligned.apk"))
     Invoke-BuildTool "$jdk\java.exe" ($signer + @('verify', "$work\signed.apk"))
     Invoke-BuildTool "$bt\zipalign.exe" @('-c', '4', "$work\signed.apk")
-    $dest = Join-Path $outputDir "$Name.apk"
+    $dest = Join-Path $outputDir $(if ($Legacy) { 'module-legacy.apk' } else { 'module.apk' })
     [IO.File]::Copy("$work\signed.apk", $dest, $true)
     Write-Host "Verified $dest"
 }

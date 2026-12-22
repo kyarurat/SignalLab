@@ -7,7 +7,6 @@ import android.content.Context;
 import android.content.pm.PackageManager;
 import android.location.*;
 import android.os.*;
-import de.robv.android.xposed.*;
 import java.lang.ref.WeakReference;
 import java.util.*;
 import java.util.concurrent.Executor;

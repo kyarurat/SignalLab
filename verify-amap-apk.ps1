@@ -1,7 +1,8 @@
 #Requires -Version 7.2
 # Offline regression for the APK built from this checkout. No Android SDK or phone needed.
-param([string]$Apk = (Join-Path $PSScriptRoot 'out/module.apk'))
+param([string]$Apk, [switch]$Legacy)
 $ErrorActionPreference = 'Stop'
+if (!$Apk) { $Apk = Join-Path $PSScriptRoot $(if ($Legacy) { 'out/module-legacy.apk' } else { 'out/module.apk' }) }
 
 function Read-ApkEntry([string]$Name, [int]$Limit = [int]::MaxValue) {
     $entry = $zip.GetEntry($Name)
@@ -18,6 +19,10 @@ function Add-DexClasses([byte[]]$Dex) {
     $count = [BitConverter]::ToInt32($Dex, 96)
     $offset = [BitConverter]::ToInt32($Dex, 100)
     $text = [Text.Encoding]::ASCII.GetString($Dex)
+    if ($Legacy -and $text.Contains('Lio/github/libxposed/')) { throw 'Legacy DEX references libxposed' }
+    if (!$Legacy -and ($text.Contains('Lde/robv/android/xposed/') -or $text.Contains('Landroid/app/AndroidAppHelper;'))) {
+        throw 'Modern DEX references the legacy API'
+    }
     for ($i = 0; $i -lt $count; $i++) {
         $type = [BitConverter]::ToInt32($Dex, ($offset + 32 * $i))
         $id = [BitConverter]::ToInt32($Dex, ($types + 4 * $type))
@@ -30,16 +35,29 @@ function Add-DexClasses([byte[]]$Dex) {
 
 $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $Apk).Path)
 try {
-    foreach ($asset in 'xposed_init','panel/index.html','panel/app.js','panel/style.css') {
+    foreach ($asset in 'panel/index.html','panel/app.js','panel/style.css') {
         $source = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot "module/assets/$asset"))
         $actual = Read-ApkEntry "assets/$asset"
         if (![Linq.Enumerable]::SequenceEqual($source, $actual)) { throw "Stale or changed asset: $asset" }
     }
-    if ([Text.Encoding]::UTF8.GetString((Read-ApkEntry 'assets/xposed_init')).Trim() -cne 'top.kyarurat.signallab.Hooks') {
-        throw 'Unexpected Xposed entry point'
-    }
-
     $files = @($zip.Entries | Where-Object Length -gt 0 | ForEach-Object FullName)
+    if ($Legacy) {
+        if (($files -cmatch '^META-INF/xposed/') -or
+           [Text.Encoding]::UTF8.GetString((Read-ApkEntry 'assets/xposed_init')).Trim() -cne 'top.kyarurat.signallab.LegacyEntry') {
+            throw 'Unexpected legacy Xposed entry points'
+        }
+    } else {
+        if ($zip.GetEntry('assets/xposed_init')) { throw 'Modern APK contains a legacy entry point' }
+        $metadata = @{
+            'java_init.list' = 'top.kyarurat.signallab.ModernEntry'
+            'scope.list' = 'top.kyarurat.signalprobe'
+            'module.prop' = @('minApiVersion=102','targetApiVersion=102','staticScope=false') -join [char]10
+        }
+        foreach ($name in $metadata.Keys) {
+            $value = [Text.Encoding]::UTF8.GetString((Read-ApkEntry "META-INF/xposed/$name")).Replace([string][char]13, '').Trim()
+            if ($value -cne $metadata[$name]) { throw "Unexpected libxposed metadata: $name" }
+        }
+    }
     foreach ($pattern in '^assets/ae/res\.zip$', '^assets/ae/GNaviConfig\.xml$', '^assets/map_assets/style_.+\.data$',
                           '^assets/map_assets/icons_.+\.data$', '^assets/icons_assets/icons_.+\.png$') {
         if (!($files -cmatch $pattern)) { throw "Missing map resources: $pattern" }
@@ -61,15 +79,36 @@ try {
     $pages = 'PanelActivity','CaptureActivity','PermissionsActivity','LocationSettingsActivity','SimulationMapActivity'
     $required = @('com/amap/api/location/AMapLocationClient','com/amap/api/location/APSService',
                   'com/amap/api/maps/MapView','com/amap/api/maps/AMap')
-    foreach ($name in $pages + 'Hooks' + 'AmapSettings') { $required += "top/kyarurat/signallab/$name" }
+    foreach ($name in $pages + 'Hooks' + 'AmapSettings' + 'ScopeSource') { $required += "top/kyarurat/signallab/$name" }
+    if ($Legacy) {
+        $required += 'top/kyarurat/signallab/LegacyEntry'
+        if ($classes.Contains('Ltop/kyarurat/signallab/ModernEntry;') -or
+            $classes.Contains('Ltop/kyarurat/signallab/ScopeProvider;') -or ($classes -cmatch '^Lio/github/libxposed/')) {
+            throw 'Legacy APK contains modern classes'
+        }
+    } else {
+        $required += @('top/kyarurat/signallab/ModernEntry','top/kyarurat/signallab/ScopeProvider',
+            'io/github/libxposed/service/XposedProvider','io/github/libxposed/service/XposedServiceHelper',
+            'io/github/libxposed/service/XposedService','io/github/libxposed/service/IXposedService')
+        if ($classes.Contains('Ltop/kyarurat/signallab/LegacyEntry;')) { throw 'Unexpected legacy class' }
+    }
     foreach ($name in $required) {
         if (!$classes.Contains("L$name;")) { throw "Missing class: $name" }
     }
-    if ($classes.Contains('Lde/robv/android/xposed/XposedBridge;')) { throw 'Bundled Xposed API stubs' }
+    if ($classes -cmatch '^L(de/robv/android/xposed/|io/github/libxposed/api/|android/app/AndroidAppHelper;)') {
+        throw 'Bundled Xposed API stubs'
+    }
 
     # AXML stores ASCII names in either UTF-8 or UTF-16LE. Do not dump the manifest or Key values.
     $manifest = [Text.Encoding]::ASCII.GetString((Read-ApkEntry 'AndroidManifest.xml')).Replace([string][char]0, '')
     if ($manifest -match 'com\.amap\.api\.v2\.apikey') { throw 'Static AMap API Key metadata' }
+    if ($manifest.Contains('io.github.libxposed.service.XposedProvider')) { throw 'Unrestricted service provider in manifest' }
+    foreach ($name in 'top.kyarurat.signallab.ScopeProvider','top.kyarurat.signallab.XposedService') {
+        if ($manifest.Contains($name) -eq [bool]$Legacy) { throw "Wrong service declaration: $name" }
+    }
+    foreach ($name in 'xposedmodule','xposeddescription','xposedminversion','xposedscope') {
+        if ($manifest.Contains($name) -ne [bool]$Legacy) { throw "Wrong legacy metadata: $name" }
+    }
     foreach ($name in $pages + 'com.amap.api.location.APSService') {
         if (!$manifest.Contains($name)) { throw "Missing manifest component: $name" }
     }
@@ -83,4 +122,4 @@ foreach ($file in 'web.mjs','module/assets/panel/app.js','module/assets/panel/in
         throw "Unexpected Key access in $file"
     }
 }
-Write-Host 'PASS: APK assets, ARM binaries, DEX classes, manifest and Web Key checks'
+Write-Host 'PASS: APK entry points, scope service, assets, ARM binaries, DEX classes, manifest and Web Key checks'

@@ -184,9 +184,10 @@ public final class PanelActivity extends Activity {
                     return new JSONObject().put("ok", true).toString();
                 }
                 switch (op) {
-                    case "state": case "apps": case "select": case "apply": case "reset": case "launch":
+                    case "state": case "apps": case "select": case "apply": case "reset": case "launch": case "refreshScope":
                     case "mark": case "capture": case "captureCancel": case "discard":
                     case "activate": case "store": case "delete":
+                    case "editProfile": case "follow": case "resetAll":
                         break;
                     default:
                         return PanelProvider.error("不支持此操作").toString();

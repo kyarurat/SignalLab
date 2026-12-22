@@ -3,7 +3,7 @@ import {randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
 import {shell,activity,panel,request,assert,launch,finish,idle,until,captureTimeout} from './test-device.mjs';
 const base=await idle({requireMarker:true});
-assert(base.captureProtocol===2,'请先更新手机端信号台和电脑端 web.mjs');
+assert(base.captureProtocol===2 && base.env.replayVersion===2,'请先更新手机端信号台和电脑端 web.mjs');
 const all=process.argv.includes('--all');
 const slots=all?Array.from({length:10},(_,i)=>i+1):[1,10];
 const owned=new Map();
@@ -16,8 +16,12 @@ async function activate(slot) {
   await change('activate',{slot});
   assert(s.env.active===slot && s.env.activeName===owned.get(slot),'环境切换失败');
   const stored=s.env.slots.find(v=>v.slot===slot);
-  assert(s.config.gps.on===stored.gps && s.config.gps.fallback===stored.gps);
+  assert(s.config.gps.on===stored.gps && s.config.gps.fallback===(stored.gps && s.supportsFallback));
   assert(s.config.wifi.on===!!(stored.connection||stored.wifi) && s.config.ble.on===!!stored.ble);
+  assert(isDeepStrictEqual(s.env.replay,{
+    gps:stored.gps,connection:stored.connection,wifi:stored.wifi>0,ble:stored.ble>0,
+    cells:stored.cells>0,operator:false,transport:false,metered:false,ip:false
+  }),'切换槽位后未按基础默认项回放或残留高级项');
   assert(s.mockMarker===true && !Object.hasOwn(s.config.gps,'mockMarker'),'环境回放不应恢复模拟位置标记');
   return stored;
 }
@@ -88,9 +92,14 @@ try {
     assert(s.env.active===1 && (!s.config.wifi.on || s.config.wifiList) && (!s.config.ble.on || s.config.bleList));
     console.log('PASS  单独调整坐标保留无线列表');
   }
+  // Apply explicit advanced settings, then switch to another slot without any options.
+  await change('activate',{slot:1,replay:{version:2,operator:true,transport:true,metered:true,ip:true}});
+  assert(s.env.replay.operator===record.hasOperator && s.env.replay.transport===record.hasTransport &&
+    s.env.replay.metered===record.hasMetered && s.env.replay.ip===(record.networkAvailable &&
+    record.networkStatus==='ok' && record.hasIp),'已勾选的高级选项未按槽位内容生效');
   await activate(10);
   await remove(10);
-  assert(!s.env.active && Object.values(s.config).every(c=>!c.on));
+  assert(!s.env.active && Object.values(s.config).every(c=>!c.on) && isDeepStrictEqual(s.env.replay,base.env.replay));
   console.log('PASS  删除激活槽位后恢复原始通道');
 } finally {
   try {

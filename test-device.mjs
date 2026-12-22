@@ -21,12 +21,23 @@ function shell(...args) {
   return adb('-s',target().serial,'shell',...args);
 }
 const activity=pkg+'/.MainActivity';
+function assertProbeScope(s) {
+  // The probe may be stopped before launch. Scope service readiness and app
+  // process liveness are separate; a shared test must never touch other apps.
+  if(s.scopeMode===undefined || s.scopeMode===false)return;
+  assert(s.scopeMode===true && !s.scopeError &&
+    Array.isArray(s.scopePackages) && s.scopePackages.length===1 && s.scopePackages[0]===pkg &&
+    (s.scopeCount===undefined || s.scopeCount===1),
+    '作用域共享测试需要信号台已连接 LSPosed，且作用域中只有信号探针。请检查作用域并刷新后再试。');
+}
 async function request(op,extra={}) {
   assert(checked || op === 'state', '请先核对控制台和测试设备');
+  // Also require an atomic check by the phone in case membership changes in transit.
+  if(op!=='state')await request('state');
   const {proof} = target();
   const r=await fetch(origin+'/api/test',{method:'POST',redirect:'error',
       headers:{Origin:origin,'Content-Type':'application/json','X-Signal-Lab':'1','X-Signal-Device':proof},
-      body:JSON.stringify({...extra,op,pkg}),signal:AbortSignal.timeout(15000)});
+      body:JSON.stringify({...extra,op,pkg,probeOnly:true}),signal:AbortSignal.timeout(15000)});
   if(r.status===404) throw Error('请先用本项目的 web.mjs 启动本机服务');
   const data=await r.json();
   if(!r.ok || data.error) throw Error(data.error || '本地服务请求失败');
@@ -34,6 +45,7 @@ async function request(op,extra={}) {
   // Older Web processes forward the new phone's state but cannot discard drafts.
   if(r.headers.get('x-signal-capture')!=='2')delete data.captureProtocol;
   assert.equal(data.pkg,pkg,'控制台目标已改变，停止测试');
+  assertProbeScope(data);
   checked = proof;
   return data;
 }
@@ -51,6 +63,7 @@ async function finish() {
   shell('am','start','-W','-n',panel+'/.PanelActivity');
 }
 function assertIdle(s,{requireMarker=false}={}) {
+  assertProbeScope(s);
   // A pending capture temporarily turns GPS off before it has a ticket.
   assert(!s.capturePause?.active && !s.env.active && !s.env.capturing && !s.env.draft &&
     Object.values(s.config).every(c=>c.on===false),'请先退出环境、完成采集并关闭所有通道');

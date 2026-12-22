@@ -44,14 +44,14 @@ async function restored() {
 }
 async function failedLaunch(silent) {
   await prepare();
-  const claim={op:'capture',pkg,pause:true,captureId,revision:revision+1};
+  const claim={op:'capture',pkg,probeOnly:true,pause:true,captureId,revision:revision+1};
   let launches=0,aborts=0,badTicketRejected=false;
   async function device(args,checkStderr) {
     assert.deepEqual(args.slice(0,3),['-s','pinned','shell']);
     if(args[3]==='am') {
       launches++;
       assert(checkStderr && args[4]==='start' && args[6]==='top.kyarurat.signallab/.CaptureActivity');
-      const wrong=await dispatch({op:'captureAbort',pkg,revision:claim.revision,ticket:randomUUID()},
+      const wrong=await dispatch({op:'captureAbort',pkg,probeOnly:true,revision:claim.revision,ticket:randomUUID()},
         'pinned',args=>shell(...args.slice(3)));
       badTicketRejected=!!wrong.error;
       return silent?'Starting: Intent':'Error: Activity not started';
