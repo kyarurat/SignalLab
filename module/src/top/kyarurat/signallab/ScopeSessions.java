@@ -4,12 +4,13 @@ import java.util.*;
 
 /** In-memory routing. All access is serialized by PanelProvider. Never persist a scope grant. */
 final class ScopeSessions {
-    private static final long TTL=12000, LIVE=4000;
+    private static final long TTL=12000, LIVE=4000, MISSING_GRACE_MS=12000;
     private static final class Client {
         long seen,ack=-1;
     }
     private final Map<String,Map<Integer,Client>> clients=new HashMap<>();
     private final Map<String,Integer> members=new TreeMap<>();
+    private final Map<String,Long> missingSince=new HashMap<>();
     private long updated=-1;
     private boolean connected;
     static boolean eligible(String name,int uid){
@@ -18,16 +19,33 @@ final class ScopeSessions {
             && !"top.kyarurat.signallab".equals(name) && !"com.android.systemui".equals(name);
     }
     void replace(Map<String,Integer> next,long now){
+        replace(next,Collections.emptySet(),now);
+    }
+    // Only consecutive NameNotFound results count. Clearing or losing the scope,
+    // another lookup error, or seeing the package again starts a new window.
+    Set<String> replace(Map<String,Integer> next,Set<String> missing,long now){
+        if(next==null || !ready(now)){
+            clients.clear();
+            missingSince.clear();
+        }
         connected=next!=null;
         if(next==null)next=Collections.emptyMap();
-        if(!ready(now))clients.clear();
         for(String name:members.keySet())if(!Objects.equals(members.get(name),next.get(name)))clients.remove(name);
         members.clear();
         for(Map.Entry<String,Integer> e:next.entrySet())
             if(eligible(e.getKey(),e.getValue()))members.put(e.getKey(),e.getValue());
         updated=now;
+        missingSince.keySet().retainAll(missing);
+        if(!connected || missing.isEmpty())return Collections.emptySet();
+        Set<String> pending=new HashSet<>();
+        for(String name:missing){
+            long first=missingSince.computeIfAbsent(name,k->now);
+            if(now-first<MISSING_GRACE_MS)pending.add(name);
+        }
+        return pending;
     }
     boolean ready(long now){return connected && updated>=0 && now>=updated && now-updated<TTL;}
+    boolean matches(Map<String,Integer> next,long now){return ready(now) && members.equals(next);}
     boolean accepts(String name,int uid,long now){
         return name!=null && ready(now) && Integer.valueOf(uid).equals(members.get(name));
     }

@@ -10,7 +10,7 @@ const ADDRESS = '127.0.0.1';
 const PORT = 8765;
 const HOST = `${ADDRESS}:${PORT}`;
 const ORIGIN = `http://${HOST}`;
-const LIMIT = 16 * 1024; // Base64url must also fit in a Windows command line.
+const MAX_REQUEST_BYTES = 16 * 1024; // UTF-8 JSON, at most 21,846 unpadded Base64url characters.
 const FILES = new Map([
   ['/', ['index.html', 'text/html']],
   ['/index.html', ['index.html', 'text/html']],
@@ -29,6 +29,10 @@ class PanelError extends Error {
     super(message);
     this.status = status;
   }
+}
+
+function checkRequestSize(bytes) {
+  if (bytes > MAX_REQUEST_BYTES) throw new PanelError(413, '请求内容过大。');
 }
 
 async function adb(args, includeStderr = false) {
@@ -73,8 +77,9 @@ export function deviceSelector(configured = process.env.ANDROID_SERIAL) {
 const selectDevice = deviceSelector();
 
 export async function dispatch(request, serial, runAdb = adb) {
+  // JSON.stringify may expand compact numeric literals such as 1e20.
   const body = Buffer.from(JSON.stringify(request), 'utf8');
-  if (body.length > LIMIT) throw new PanelError(413, '请求内容过大。');
+  checkRequestSize(body.length);
   const prefix = ['-s', serial, 'shell'];
   if (request.op === 'manager') {
     // adb joins the remote command arguments. Quote only this fixed su command.
@@ -133,7 +138,7 @@ export async function dispatch(request, serial, runAdb = adb) {
   return result;
 }
 
-async function readRequest(req) {
+export async function readRequest(req) {
   const h = req.headers;
   if (h.origin !== ORIGIN || h['x-signal-lab'] !== '1' ||
       (h['sec-fetch-site'] && h['sec-fetch-site'] !== 'same-origin')) {
@@ -143,12 +148,12 @@ async function readRequest(req) {
       !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(h['content-type']) || h['content-encoding']) {
     throw new PanelError(415, '仅接受 UTF-8 JSON 请求。');
   }
-  if (Number(h['content-length']) > LIMIT) throw new PanelError(413, '请求内容过大。');
+  checkRequestSize(Number(h['content-length']));
   const chunks = [];
   let length = 0;
   for await (const chunk of req) {
     length += chunk.length;
-    if (length > LIMIT) throw new PanelError(413, '请求内容过大。');
+    checkRequestSize(length);
     chunks.push(chunk);
   }
   let request;

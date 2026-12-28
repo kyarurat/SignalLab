@@ -8,6 +8,7 @@ import android.bluetooth.le.BluetoothLeScanner;
 import android.bluetooth.le.ScanCallback;
 import android.bluetooth.le.ScanRecord;
 import android.bluetooth.le.ScanSettings;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.graphics.Insets;
@@ -74,7 +75,7 @@ public final class CaptureActivity extends Activity {
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
-        ticket=getIntent().getStringExtra("ticket");
+        ticket=readTicket(getIntent());
         if (ticket==null || !PanelProvider.claimCapture(ticket)) {
             ended=true;
             finish();
@@ -82,6 +83,11 @@ public final class CaptureActivity extends Activity {
         }
         getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         buildView();
+    }
+    // The ADB entry point is exported. Treat unreadable extras as an absent ticket.
+    private static String readTicket(Intent intent) {
+        try { return intent==null ? null : intent.getStringExtra("ticket"); }
+        catch(RuntimeException invalid) { return null; }
     }
     private boolean granted(String p) { return checkSelfPermission(p)==PackageManager.PERMISSION_GRANTED; }
     private boolean canScanBle() {
@@ -140,35 +146,48 @@ public final class CaptureActivity extends Activity {
     private void readSnapshot() {
         final boolean lookup=PanelProvider.requestPublicIp(ticket);
         checkingIp=lookup;
-        snapshotReader=new Thread(()->{
+        snapshotReader=new Thread(()->collectNetwork(lookup),"SnapshotReader");
+        snapshotReader.start();
+    }
+    private void collectNetwork(boolean lookup) {
+        String status="error", address=null;
+        try {
             Network before=defaultNetwork();
             JSONObject observation=NetworkSnapshot.read(getApplicationContext());
             JSONObject net=observation.optJSONObject("network");
+            JSONObject cells=observation.optJSONObject("cells");
+            boolean query=lookup && net!=null;
+            boolean available=query && net.optBoolean("available");
+            // Hand off both objects. Only the main thread may touch them from here on.
             main.post(()->{
                 if(!active)return;
                 linkData=net;
-                cellData=observation.optJSONObject("cells");
+                cellData=cells;
             });
-            if(!lookup || net==null || Thread.currentThread().isInterrupted())return;
-            // Keep the local result available even if DNS or TLS stalls.
-            try {
-                JSONObject query=new JSONObject().put("network",new JSONObject()
-                        .put("available",net.optBoolean("available")));
-                if(before!=null && before.equals(defaultNetwork()))NetworkSnapshot.queryPublicIp(query);
-                JSONObject answer=query.getJSONObject("network");
-                boolean same=before!=null && before.equals(defaultNetwork());
+            if(!query || Thread.currentThread().isInterrupted())return;
+            if(before==null)status="offline";
+            else if(!before.equals(defaultNetwork()))status="changed";
+            else {
+                JSONObject answer=new JSONObject().put("available",available);
+                NetworkSnapshot.queryPublicIp(new JSONObject().put("network",answer));
+                status=before.equals(defaultNetwork())?answer.optString("publicIpStatus","error"):"changed";
+                if("ok".equals(status))address=answer.getString("publicIp");
+            }
+        } catch(JSONException | RuntimeException unavailable) {
+            status="error";
+        } finally {
+            if(lookup){
+                String result=status, ip=address;
                 main.post(()->{
-                    if(!active)return;
                     checkingIp=false;
+                    if(!active || linkData==null)return;
                     try {
-                        String status=before==null?"offline":same?answer.optString("publicIpStatus","error"):"changed";
-                        net.put("publicIpStatus",status);
-                        if("ok".equals(status))net.put("publicIp",answer.getString("publicIp"));
+                        linkData.put("publicIpStatus",result);
+                        if(ip!=null)linkData.put("publicIp",ip);
                     } catch(JSONException ignored) {}
                 });
-            } catch(JSONException ignored) {}
-        },"SnapshotReader");
-        snapshotReader.start();
+            }
+        }
     }
     private void showSnapshot() {
         if(cellData!=null){

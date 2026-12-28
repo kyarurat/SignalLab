@@ -16,6 +16,19 @@ final class ScopeSource {
     private static volatile Runnable changed;
     private ScopeSource() {}
 
+    static android.content.SharedPreferences preferences(String group){
+        XposedService service=current.get();
+        if(service==null)throw new IllegalStateException("service disconnected");
+        if((service.getFrameworkProperties()&XposedService.PROP_CAP_REMOTE)==0)return null;
+        return service.getRemotePreferences(group);
+    }
+
+    static void delete(String group){
+        XposedService service=current.get();
+        if(service==null)throw new IllegalStateException("service disconnected");
+        service.deleteRemotePreferences(group);
+    }
+
     static void start(Runnable onChange){
         changed=onChange;
         // libxposed allows only one listener registration per process.

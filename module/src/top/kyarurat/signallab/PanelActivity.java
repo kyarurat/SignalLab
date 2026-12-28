@@ -6,18 +6,26 @@ import android.graphics.Color;
 import android.graphics.Insets;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
+import android.view.Gravity;
 import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.webkit.JavascriptInterface;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 import android.widget.Toast;
 import android.window.OnBackInvokedDispatcher;
 
@@ -32,6 +40,8 @@ public final class PanelActivity extends Activity {
     private static final String PAGE = "file:///android_asset/panel/index.html";
     private static final int SURFACE = 0xfff4f7f7;
     private WebView panel;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private Runnable backTimeout;
     private final Object monitor=new Object();
     private final ExecutorService radioReader=Executors.newSingleThreadExecutor();
     private long visibleGeneration,observedAt;
@@ -54,10 +64,6 @@ public final class PanelActivity extends Activity {
             view.setPadding(safe.left, safe.top, safe.right, safe.bottom);
             return WindowInsets.CONSUMED;
         });
-        panel = new WebView(this);
-        panel.setBackgroundColor(SURFACE);
-        panel.setSaveEnabled(false);
-        root.addView(panel, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
         setContentView(root);
         WindowInsetsController controller = window.getInsetsController();
         if (controller != null) {
@@ -67,6 +73,26 @@ public final class PanelActivity extends Activity {
         }
         root.requestApplyInsets();
 
+        try {
+            openPanel(root);
+        } catch (RuntimeException | LinkageError unavailable) {
+            showPanelFailure();
+            return;
+        }
+        if (savedInstanceState == null && PermissionsActivity.needsAttention(this)) {
+            startActivity(new Intent(this, PermissionsActivity.class));
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::handleBack);
+        }
+    }
+
+    private void openPanel(FrameLayout root) {
+        panel = new WebView(this);
+        panel.setBackgroundColor(SURFACE);
+        panel.setSaveEnabled(false);
+        root.addView(panel, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
         WebSettings settings = panel.getSettings();
         settings.setUseWideViewPort(true);
         settings.setAllowFileAccess(false);
@@ -78,6 +104,10 @@ public final class PanelActivity extends Activity {
         settings.setJavaScriptCanOpenWindowsAutomatically(false);
         settings.setJavaScriptEnabled(true);
         panel.setWebViewClient(new WebViewClient() {
+            @Override public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                if (view == panel) showPanelFailure();
+                return true;
+            }
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 return true;
             }
@@ -88,13 +118,44 @@ public final class PanelActivity extends Activity {
         });
         panel.addJavascriptInterface(new Bridge(), "Signal");
         panel.loadUrl(PAGE);
-        if (savedInstanceState == null && PermissionsActivity.needsAttention(this)) {
-            startActivity(new Intent(this, PermissionsActivity.class));
+    }
+
+    private void showPanelFailure() {
+        boolean leaving = backTimeout != null;
+        releasePanel();
+        if (isFinishing() || isDestroyed()) return;
+        if (leaving) {
+            finish();
+            return;
         }
-        if (Build.VERSION.SDK_INT >= 33) {
-            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
-                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::handleBack);
-        }
+        // Let the user retry explicitly. A broken WebView must not cause a restart loop.
+        LinearLayout fallback = new LinearLayout(this);
+        fallback.setBackgroundColor(SURFACE);
+        fallback.setOrientation(LinearLayout.VERTICAL);
+        fallback.setGravity(Gravity.CENTER);
+        TextView message = new TextView(this);
+        message.setGravity(Gravity.CENTER);
+        message.setTextColor(0xff223737);
+        message.setText("面板加载失败。\n请检查系统 WebView 是否已启用或正在更新。");
+        fallback.addView(message);
+        Button retry = new Button(this);
+        retry.setText("重新打开面板");
+        retry.setOnClickListener(v -> recreate());
+        fallback.addView(retry);
+        setContentView(fallback);
+    }
+
+    private void releasePanel() {
+        cancelBack();
+        main.removeCallbacks(wakePanel);
+        WebView view = panel;
+        panel = null;
+        if (view == null) return;
+        ViewParent parent = view.getParent();
+        if (parent instanceof ViewGroup) ((ViewGroup) parent).removeView(view);
+        // destroy() releases the bridge too. Avoid calling JS APIs on a dead renderer.
+        try { view.destroy(); }
+        catch (RuntimeException | LinkageError ignored) {}
     }
 
     // No public IP requests here. Polling only samples the current default link
@@ -172,7 +233,7 @@ public final class PanelActivity extends Activity {
 
         @JavascriptInterface public String request(String body) {
             try {
-                if (body == null || body.length() > 16384 || isFinishing() || isDestroyed()) {
+                if (!PanelProvider.validRequest(body) || isFinishing() || isDestroyed()) {
                     return PanelProvider.error("请求已失效").toString();
                 }
                 JSONObject request = new JSONObject(body);
@@ -250,11 +311,40 @@ public final class PanelActivity extends Activity {
     }
 
     private void handleBack() {
-        if (panel == null) return;
-        panel.evaluateJavascript("typeof window.onPanelBack==='function' && window.onPanelBack()", handled -> {
-            if (!"true".equals(handled) && !isFinishing() && !isDestroyed()) finish();
-        });
+        if (isFinishing() || isDestroyed() || backTimeout != null) return;
+        if (panel == null) {
+            finish();
+            return;
+        }
+        // A wedged renderer may never deliver the callback.
+        Runnable pending = () -> {
+            backTimeout = null;
+            if (!isFinishing() && !isDestroyed()) finish();
+        };
+        backTimeout = pending;
+        main.postDelayed(pending, 1000);
+        try {
+            panel.evaluateJavascript("typeof window.onPanelBack==='function' && window.onPanelBack()", handled -> {
+                if (backTimeout != pending) return;
+                cancelBack();
+                if (!"true".equals(handled) && !isFinishing() && !isDestroyed()) finish();
+            });
+        } catch (RuntimeException | LinkageError unavailable) {
+            cancelBack();
+            finish();
+        }
     }
+
+    private void cancelBack() {
+        if (backTimeout != null) main.removeCallbacks(backTimeout);
+        backTimeout = null;
+    }
+
+    private final Runnable wakePanel = () -> {
+        if (panel == null || isFinishing() || isDestroyed()) return;
+        try { panel.evaluateJavascript("window.panelWake && window.panelWake()", null); }
+        catch (RuntimeException | LinkageError unavailable) { showPanelFailure(); }
+    };
 
     @Override public void onBackPressed() { handleBack(); }
     @Override protected void onPause() {
@@ -263,27 +353,27 @@ public final class PanelActivity extends Activity {
             visibleGeneration++;
             latest=null;
         }
-        if (panel != null) panel.onPause();
+        cancelBack();
+        main.removeCallbacks(wakePanel);
+        if (panel != null) {
+            try { panel.onPause(); }
+            catch (RuntimeException | LinkageError unavailable) { showPanelFailure(); }
+        }
         super.onPause();
     }
     @Override protected void onResume() {
         super.onResume();
         synchronized(monitor){foreground=true;}
         if (panel != null) {
-            panel.onResume();
-            panel.postDelayed(() -> {
-                if (panel != null) panel.evaluateJavascript("window.panelWake && window.panelWake()",null);
-            },250);
+            try {
+                panel.onResume();
+                main.postDelayed(wakePanel, 250);
+            } catch (RuntimeException | LinkageError unavailable) { showPanelFailure(); }
         }
     }
     @Override protected void onDestroy() {
         radioReader.shutdownNow();
-        if (panel != null) {
-            panel.removeJavascriptInterface("Signal");
-            ((ViewGroup) panel.getParent()).removeView(panel);
-            panel.destroy();
-            panel = null;
-        }
+        releasePanel();
         super.onDestroy();
     }
 }

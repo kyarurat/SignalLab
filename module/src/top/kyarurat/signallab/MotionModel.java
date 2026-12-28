@@ -47,14 +47,8 @@ final class MotionModel {
     static void configure(JSONObject gps,JSONObject options,JSONObject previous,long now)throws JSONException{
         gps.remove("motion");
         if(options==null)return;
-        String mode=options.getString("mode");
-        if(!"fixed".equals(mode) && !"offset".equals(mode) && !"drift".equals(mode))
-            throw new JSONException("mode");
-        JSONObject clean=new JSONObject().put("mode",mode)
-            .put("radius",number(options,"radius",0.1,1000,5,false))
-            .put("intervalMs",(int)number(options,"intervalMs",500,60000,1000,true))
-            .put("periodMs",(int)number(options,"periodMs",2000,120000,10000,true))
-            .put("focus",(int)number(options,"focus",0,3,2,true));
+        JSONObject clean=options(options);
+        String mode=clean.getString("mode");
         // Keep legacy/default fixed configurations byte-compatible.
         if("fixed".equals(mode))return;
         JSONObject old=previous==null?null:previous.optJSONObject("motion");
@@ -69,10 +63,22 @@ final class MotionModel {
         gps.put("motion",clean);
     }
 
+    static JSONObject options(JSONObject options)throws JSONException{
+        String mode=options.getString("mode");
+        if(!"fixed".equals(mode) && !"offset".equals(mode) && !"drift".equals(mode))
+            throw new JSONException("mode");
+        return new JSONObject().put("mode",mode)
+            .put("radius",number(options,"radius",0.1,1000,5,false))
+            .put("intervalMs",(int)number(options,"intervalMs",500,60000,1000,true))
+            .put("periodMs",(int)number(options,"periodMs",2000,120000,10000,true))
+            .put("focus",(int)number(options,"focus",0,3,2,true));
+    }
+
     static boolean shift(JSONObject gps,long delta,boolean reboot)throws JSONException{
         JSONObject o=gps.optJSONObject("motion");
         if(o==null || !gps.optBoolean("on") || (!reboot && !"drift".equals(o.optString("mode"))))return false;
-        o.put("start",reboot?0L:o.getLong("start")+delta);
+        long start=Math.max(0,o.optLong("start",0));
+        o.put("start",reboot || delta<0 || start>Long.MAX_VALUE-delta?0L:start+delta);
         return true;
     }
 
@@ -82,11 +88,13 @@ final class MotionModel {
         JSONObject o=gps.optJSONObject("motion");
         if(o==null)o=new JSONObject();
         mode=o.optString("mode","fixed");
-        radius=o.optDouble("radius",5);
-        intervalMs=o.optInt("intervalMs",1000);
-        periodMs=o.optInt("periodMs",10000);
-        focus=o.optInt("focus",2);
-        start=o.optLong("start",0);
+        double r=o.optDouble("radius",5);
+        radius=r>=0.1 && r<=1000?r:5;
+        int interval=o.optInt("intervalMs",1000),period=o.optInt("periodMs",10000),bias=o.optInt("focus",2);
+        intervalMs=interval>=500 && interval<=60000?interval:1000;
+        periodMs=period>=2000 && period<=120000?period:10000;
+        focus=bias>=0 && bias<=3?bias:2;
+        start=Math.max(0,o.optLong("start",0));
         seed=o.optLong("seed",0);
         offset="offset".equals(mode)?target(1):null;
     }

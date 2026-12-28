@@ -15,6 +15,7 @@ public final class LegacyEntry implements IXposedHookLoadPackage {
 
 abstract class XC_MethodHook extends de.robv.android.xposed.XC_MethodHook {}
 final class XposedBridge {
+    static boolean frameworkError(Error failure){return false;}
     static void log(String message){de.robv.android.xposed.XposedBridge.log(message);}
     static void hookAllMethods(Class<?> cls,String name,XC_MethodHook callback){
         de.robv.android.xposed.XposedBridge.hookAllMethods(cls,name,callback);

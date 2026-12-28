@@ -84,3 +84,16 @@ Set-Content -LiteralPath $test -Encoding utf8NoBOM -Value $fixture.Replace('// I
 $java=if($env:JAVA_HOME){Join-Path $env:JAVA_HOME 'bin/java.exe'} else {'java'}
 & $java '-Dfile.encoding=UTF-8' $test (Resolve-Path -LiteralPath $Apk).Path
 if($LASTEXITCODE -ne 0){throw 'Location hook checks failed'}
+
+# Exercise the actual stream logic and registration hooks with a controllable clock.
+$begin=$source.IndexOf('static void tick(){')
+$end=$source.IndexOf('private static final class OneFix')
+$install=$source.IndexOf('static void install(){')
+$cut=$source.IndexOf('XposedHelpers.findAndHookMethod(LocationManager.class,"getLastKnownLocation"')
+if ($begin -lt 0 -or $end -le $begin -or $install -le $end -or $cut -le $install) {throw 'LocationFallback changed; check listener fixture.'}
+$methods=$source.Substring($begin,$end-$begin)+$source.Substring($install,$cut-$install)+'}'
+$fixture=Get-Content -Raw -Encoding utf8 (Join-Path $PSScriptRoot 'tests/location-hooks/ListenerCheck.java')
+$test=Join-Path $folder 'ListenerCheck.java'
+Set-Content -LiteralPath $test -Encoding utf8NoBOM -Value $fixture.Replace('// PRODUCTION_METHODS',$methods)
+& $java '-Dfile.encoding=UTF-8' $test
+if($LASTEXITCODE -ne 0){throw 'Location listener checks failed'}

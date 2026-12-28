@@ -79,8 +79,12 @@ final class Environments {
     static synchronized void consume(JSONObject data){ if(pending==data)pending=null; }
     static String key(int slot){return "environment."+slot;}
     static JSONObject read(SharedPreferences prefs,int slot)throws JSONException{
-        String stored=prefs.getString(key(slot),null);
-        return stored==null?null:new JSONObject(stored);
+        try{
+            String stored=prefs.getString(key(slot),null);
+            if(stored==null)return null;
+            JSONObject record=new JSONObject(stored);
+            return record.optJSONObject("data")==null?null:record;
+        }catch(ClassCastException | JSONException corrupt){return null;}
     }
     // Invoked only from the foreground, packaged Android panel. Keep the full record
     // out of state(), the PC API, shell replies and the normal target sync.
@@ -233,9 +237,9 @@ final class Environments {
         for(int i=1;i<=10;i++){
             JSONObject record=read(prefs,i);
             if(record==null)continue;
-            list.put(summary(record.getJSONObject("data")).put("slot",i).put("name",record.getString("name"))
-                    .put("savedAt",record.getLong("savedAt")));
-            if(i==active)name=record.getString("name");
+            list.put(summary(record.getJSONObject("data")).put("slot",i).put("name",record.optString("name"))
+                    .put("savedAt",record.optLong("savedAt")));
+            if(i==active)name=record.optString("name");
         }
         synchronized(Environments.class){
             expire();

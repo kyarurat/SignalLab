@@ -137,41 +137,64 @@ final class LocationFallback {
     /** Also runs while the first configuration is loading. The original registrations
      * must survive switching the feature on and off without restarting the app. */
     static void tick(){
-        List<Stream> copy=new ArrayList<>();
+        List<Registration> copy=new ArrayList<>();
         synchronized(streams) {
             Iterator<WeakReference<Stream>> it=streams.iterator();
             while(it.hasNext()){
                 Stream stream=it.next().get();
-                if(stream==null||!stream.live) it.remove();
-                else copy.add(stream);
+                if(stream==null||stream.current==null)it.remove();
+                else if(stream.current.ready)copy.add(stream.current);
             }
         }
-        for(Stream stream:copy)stream.pump();
+        for(Registration registration:copy)registration.pump();
     }
     private static Stream lookup(LocationListener listener,String provider){
         synchronized(streams){
             for(WeakReference<Stream> ref:streams){
                 Stream s=ref.get();
-                if(s!=null&&s.live&&s.target==listener&&s.provider.equals(provider))return s;
+                if(s!=null&&s.current!=null&&s.target==listener&&s.provider.equals(provider))return s;
             }
         }
         return null;
     }
+    // Android replaces requests by (listener, provider). Preserve that transport identity
+    // even across re-registration. Only the request state and its queued work change.
     private static final class Stream implements LocationListener {
         final LocationListener target;
         final String provider;
+        volatile Registration current;
+        Stream(LocationListener listener,String provider){
+            target=listener;this.provider=provider;
+        }
+        @Override public void onLocationChanged(Location l){
+            Registration r=current;
+            if(r!=null)r.receive(l,null);
+        }
+        @Override public void onLocationChanged(List<Location> list){
+            Registration r=current;
+            if(r!=null)r.receive(null,list);
+        }
+        @Override public void onStatusChanged(String p,int status,Bundle e){if(current!=null)target.onStatusChanged(p,status,e);}
+        @Override public void onProviderEnabled(String p){if(current!=null)target.onProviderEnabled(p);}
+        @Override public void onProviderDisabled(String p){if(current!=null)target.onProviderDisabled(p);}
+        @Override public void onFlushComplete(int id){if(current!=null)target.onFlushComplete(id);}
+    }
+    private static final class Registration {
+        final Stream stream;
         final LocationManager manager;
-        volatile boolean live=true;
-        private Executor executor;
-        private long interval,expires,lastReal,nextAt;
+        private final Executor executor;
+        private final long interval,expires;
+        private final float distance;
+        // Guarded by streams. Previous is held only while a replacement might fail.
+        private Registration previous;
+        private boolean ready,failed;
+        private long nextAt;
         private int left;
-        private float distance;
         private double lastLat,lastLon;
         private boolean delivered,queued;
-        Stream(LocationListener listener,String provider,LocationManager lm){
-            target=listener;this.provider=provider;manager=lm;
-        }
-        synchronized void registered(Executor ex,LocationRequest request){
+        Registration(Stream stream,LocationManager lm,Executor ex,LocationRequest request){
+            this.stream=stream;
+            manager=lm;
             long now=SystemClock.elapsedRealtime();
             executor=ex;
             interval=Math.max(1000,Math.max(request.getIntervalMillis(),request.getMinUpdateIntervalMillis()));
@@ -179,44 +202,40 @@ final class LocationFallback {
             expires=duration>=Long.MAX_VALUE-now?Long.MAX_VALUE:now+duration;
             distance=request.getMinUpdateDistanceMeters();
             left=request.getMaxUpdates();
-            delivered=false;
             nextAt=now+WAIT_MS;
-            lastReal=0;
         }
         private void unregister(){
-            try{manager.removeUpdates(this);}catch(RuntimeException ignored){}
+            try{manager.removeUpdates(stream);}catch(RuntimeException ignored){}
         }
-        private int accept(int n){
+        private void finish(){
+            synchronized(streams){
+                if(stream.current!=this)return;
+                stream.current=null;
+                if(!ready)return; // registration hook will clean up after the OS call
+            }
+            unregister();
+        }
+        void receive(Location single,List<Location> batch){
+            int n=batch==null?1:batch.size();
             boolean done;
             synchronized(this){
-                if(!live || n==0)return 0;
-                lastReal=SystemClock.elapsedRealtime();
+                if(stream.current!=this || n==0 || left<=0)return;
+                long lastReal=SystemClock.elapsedRealtime();
                 long gap=interval>Long.MAX_VALUE/2?Long.MAX_VALUE:Math.max(3500,interval*2);
                 nextAt=gap>=Long.MAX_VALUE-lastReal?Long.MAX_VALUE:lastReal+gap;
-                // The system only counts real fixes. Include earlier synthetic fixes in
-                // the request's budget and release the transport when that budget is spent.
-                if(left>0) {
-                    n=Math.min(n,left);
-                    left-=n;
-                    if(left==0)live=false;
-                }
-                done=!live;
+                // Count real fixes even if an immediate callback beats the registration return.
+                n=Math.min(n,left);
+                left-=n;
+                done=left==0;
             }
-            if(done)unregister();
-            return n;
+            try{
+                if(stream.current!=this)return;
+                if(batch==null)stream.target.onLocationChanged(single);
+                else stream.target.onLocationChanged(n==batch.size()?batch:new ArrayList<>(batch.subList(0,n)));
+            }finally{if(done)finish();}
         }
-        @Override public void onLocationChanged(Location l){ if(accept(1)>0)target.onLocationChanged(l); }
-        @Override public void onLocationChanged(List<Location> list){
-            int accepted=accept(list.size());
-            if(accepted>0)target.onLocationChanged(accepted==list.size()?list:new ArrayList<>(list.subList(0,accepted)));
-        }
-        @Override public void onStatusChanged(String p,int status,Bundle e){if(live)target.onStatusChanged(p,status,e);}
-        @Override public void onProviderEnabled(String p){if(live)target.onProviderEnabled(p);}
-        @Override public void onProviderDisabled(String p){if(live)target.onProviderDisabled(p);}
-        @Override public void onFlushComplete(int id){if(live)target.onFlushComplete(id);}
-
         private boolean due(long now,Hooks.Frame f){
-            if(!live || left<=0 || now<nextAt || now>=expires || f==null || interval==Long.MAX_VALUE)return false;
+            if(stream.current!=this || left<=0 || now<nextAt || now>=expires || f==null || interval==Long.MAX_VALUE)return false;
             if(delivered && distance>0){
                 float[] delta=new float[1];
                 MotionModel.Fix point=f.motion.sample(now);
@@ -226,15 +245,13 @@ final class LocationFallback {
             return true;
         }
         void pump(){
-            final Executor ex;
+            long now=SystemClock.elapsedRealtime();
+            if(now>=expires){finish();return;}
             synchronized(this){
-                long now=SystemClock.elapsedRealtime();
-                if(now>=expires){live=false;return;}
                 if(queued || !due(now,Hooks.fallback()))return;
                 queued=true;
-                ex=executor;
             }
-            try{ex.execute(this::send);}
+            try{executor.execute(this::send);}
             catch(RuntimeException stopped){synchronized(this){queued=false;}}
         }
         private void send(){
@@ -244,18 +261,18 @@ final class LocationFallback {
                 queued=false;
                 Hooks.Frame f=Hooks.fallback();
                 long now=SystemClock.elapsedRealtime();
-                if(!due(now,f)||!permitted(manager,provider))return;
-                loc=fix(f,provider,"监听");
+                if(!due(now,f)||!permitted(manager,stream.provider)||stream.current!=this)return;
+                loc=fix(f,stream.provider,"监听");
                 nextAt=interval>=Long.MAX_VALUE-now?Long.MAX_VALUE:now+interval;
                 MotionModel.Fix point=f.motion.sample(loc.getElapsedRealtimeNanos()/1000000L);
                 lastLat=point.lat;
                 lastLon=point.lon;
                 delivered=true;
                 done=--left==0;
-                if(done)live=false;
             }
-            if(done)unregister();
-            target.onLocationChanged(loc);
+            // Never hold the registry or request lock while calling application code.
+            try{if(stream.current==this)stream.target.onLocationChanged(loc);}
+            finally{if(done)finish();}
         }
     }
 
@@ -310,36 +327,58 @@ final class LocationFallback {
         // delegate here, so each listener gets only one synthetic update per period.
         XposedHelpers.findAndHookMethod(LocationManager.class,"requestLocationUpdates",
             String.class,LocationRequest.class,Executor.class,LocationListener.class,new XC_MethodHook(){
+                private final Map<MethodHookParam,Registration> pending=new WeakHashMap<>();
                 @Override protected void beforeHookedMethod(MethodHookParam p){
                     String provider=(String)p.args[0];
                     LocationListener target=(LocationListener)p.args[3];
                     if(!supported(provider)||target==null||target instanceof Stream||p.args[1]==null||p.args[2]==null)return;
-                    Stream s=lookup(target,provider);
-                    if(s==null)s=new Stream(target,provider,(LocationManager)p.thisObject);
-                    p.args[3]=s;
+                    synchronized(streams){
+                        Stream s=lookup(target,provider);
+                        if(s==null){
+                            s=new Stream(target,provider);
+                            streams.add(new WeakReference<>(s));
+                        }
+                        Registration r=new Registration(s,(LocationManager)p.thisObject,
+                                (Executor)p.args[2],(LocationRequest)p.args[1]);
+                        pending.put(p,r);
+                        r.previous=s.current;
+                        s.current=r;
+                        p.args[3]=s;
+                    }
                 }
                 @Override protected void afterHookedMethod(MethodHookParam p){
-                    if(p.hasThrowable()||!(p.args[3] instanceof Stream))return;
-                    Stream s=(Stream)p.args[3];
-                    s.registered((Executor)p.args[2],(LocationRequest)p.args[1]);
+                    Registration r;
                     synchronized(streams){
-                        if(lookup(s.target,s.provider)==null)streams.add(new WeakReference<>(s));
+                        r=pending.remove(p);
+                        if(r==null)return;
+                        Stream s=r.stream;
+                        if(p.hasThrowable()){
+                            r.failed=true;
+                            while(s.current!=null && s.current.failed)s.current=s.current.previous;
+                            return;
+                        }
+                        r.previous=null;
+                        r.ready=true;
+                        if(s.current!=null)return;
                     }
+                    // An immediate callback spent the budget or removed the listener during registration.
+                    r.unregister();
                 }
             });
         XposedHelpers.findAndHookMethod(LocationManager.class,"removeUpdates",LocationListener.class,new XC_MethodHook(){
             @Override protected void beforeHookedMethod(MethodHookParam p){
                 if(p.args[0] instanceof Stream)return;
-                List<Stream> removed=new ArrayList<>();
+                List<Registration> removed=new ArrayList<>();
                 synchronized(streams){
                     for(WeakReference<Stream> ref:streams){
                         Stream s=ref.get();
-                        if(s!=null && s.live && s.target==p.args[0]){
-                            s.live=false;removed.add(s);
+                        if(s!=null && s.current!=null && s.target==p.args[0]){
+                            removed.add(s.current);
+                            s.current=null;
                         }
                     }
                 }
-                for(Stream s:removed)s.manager.removeUpdates(s);
+                for(Registration r:removed)r.unregister();
             }
         });
         XposedHelpers.findAndHookMethod(LocationManager.class,"requestFlush",String.class,

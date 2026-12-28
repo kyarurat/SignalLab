@@ -2,7 +2,38 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {randomUUID} from 'node:crypto';
-import {dispatch} from './web.mjs';
+import {dispatch,readRequest} from './web.mjs';
+
+function httpRequest(chunks, length) {
+  const headers={origin:'http://127.0.0.1:8765','x-signal-lab':'1','content-type':'application/json'};
+  if(length!==undefined)headers['content-length']=String(length);
+  return Object.assign(chunks,{headers,headersDistinct:{'content-type':['application/json']}});
+}
+function fullRequest() {
+  const body={op:'state',label:'测'.repeat(5300),value:1e20};
+  body.label+='a'.repeat(16384-Buffer.byteLength(JSON.stringify(body)));
+  return Buffer.from(JSON.stringify(body));
+}
+test('16 KiB of UTF-8 JSON survives HTTP chunking and the unpadded Base64url bridge',async()=>{
+  const raw=fullRequest();
+  const req=await readRequest(httpRequest([raw.subarray(0,1024),raw.subarray(1024)],raw.length));
+  await dispatch(req,'device',async args=>{
+    const encoded=args.at(-1);
+    assert.equal(encoded.length,21846);
+    assert.deepEqual(Buffer.from(encoded,'base64url'),raw);
+    return 'Result: Bundle[{data=e30}]';
+  });
+});
+test('oversized headers, chunked bodies and reserialized JSON are rejected',async()=>{
+  const raw=fullRequest();
+  await assert.rejects(readRequest(httpRequest([],16385)),{status:413});
+  await assert.rejects(readRequest(httpRequest([raw,Buffer.from(' ')])),{status:413});
+  const compact=raw.toString().replace(String(1e20),'1e20').replace('测','测a');
+  assert(Buffer.byteLength(compact)<16384);
+  const req=await readRequest(httpRequest([Buffer.from(compact)]));
+  assert.equal(Buffer.byteLength(JSON.stringify(req)),16385);
+  await assert.rejects(dispatch(req,'device',()=>assert.fail('oversized payload reached ADB')),{status:413});
+});
 
 const pkg='top.kyarurat.signalprobe';
 const claim={op:'capture',pkg,revision:7,captureId:randomUUID(),pause:true};

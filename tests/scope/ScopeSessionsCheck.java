@@ -25,7 +25,7 @@ final class ScopeSessionsCheck {
         for(String name:new String[]{null,"","android","com.android.systemui","top.kyarurat.signallab",
                 "example..alpha",".example","example.","example.1alpha","example.a:process","example.a\n"})
             check(!ScopeSessions.eligible(name,UA),"unsafe package accepted");
-        for(int uid:new int[]{-1,0,1000,9999,20000,99001,100101,120000})
+        for(int uid:new int[]{-1,0,1000,9999,20000,29999,90000,98999,99001,100101,120000,199999})
             check(!ScopeSessions.eligible(A,uid),"invalid UID accepted");
         check(ScopeSessions.eligible(A,10000) && ScopeSessions.eligible(A,19999),"app UID edges");
         Map<String,Integer> members=pair();
@@ -81,6 +81,9 @@ final class ScopeSessionsCheck {
         s.seen(A,10,110,7);
         s.seen(B,20,111,6);
         s.replace(pair(),120);
+        check(s.matches(pair(),121) && !s.matches(null,121) &&
+              !s.matches(Collections.singletonMap(A,UA),121),"only unchanged live membership preserves sync status");
+        check(!s.matches(pair(),12120),"expired membership needs another synchronization");
         check(s.count(120)==2 && !s.allAcknowledged(7,120),"refresh must retain pending clients");
         Map<String,Integer> switched=new HashMap<>();
         switched.put(A,UA);
@@ -122,11 +125,32 @@ final class ScopeSessionsCheck {
         s.replace(pair(),10);
         check(s.last(B)==0 && !s.accepts(A,UA,9),"clock rollback starts a fresh session");
     }
+    private static void missingPackages(){
+        ScopeSessions s=new ScopeSessions();
+        Map<String,Integer> present=Collections.singletonMap(A,UA);
+        Set<String> b=Collections.singleton(B),c=Collections.singleton(C);
+        Set<String> both=new HashSet<>(Arrays.asList(B,C));
+        check(s.replace(present,b,0).equals(b),"initial miss is protected even at clock zero");
+        check(s.replace(present,both,4000).equals(both),"each package has its own interval");
+        check(s.replace(present,both,8000).equals(both),"repeat miss is not enough");
+        check(s.replace(present,both,12000).equals(c),"only the older miss has expired");
+        check(s.replace(present,both,16000).isEmpty(),"expired misses stay expired");
+        s.replace(pair(),17000);
+        check(s.replace(present,b,18000).equals(b),"a successful lookup resets the interval");
+        s.replace(null,22000);
+        check(s.replace(present,b,30000).equals(b),"service interruption invalidates earlier misses");
+        check(s.replace(present,b,50000).equals(b),"a long gap is not continuous evidence");
+        check(s.replace(present,b,1000).equals(b),"clock rollback restarts the interval");
+        s.replace(present,Collections.emptySet(),8000);
+        check(s.replace(present,b,13000).equals(b),"leaving the scope or a different lookup error resets misses");
+        check(s.accepts(A,UA,13000) && !s.accepts(B,UB,13000),"no live access granted by the grace period");
+    }
     public static void main(String[] args){
         membership();
         pause();
         revocation();
         timeout();
+        missingPackages();
         System.out.println("PASS "+checks+" scope checks covering UIDs, processes, revocation, timeout and pause acknowledgements");
     }
 }

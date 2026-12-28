@@ -6,6 +6,8 @@ import android.bluetooth.BluetoothDevice;
 import android.bluetooth.le.ScanRecord;
 import android.bluetooth.le.ScanResult;
 import android.content.Context;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.location.GnssStatus;
 import android.location.Location;
 import android.net.Uri;
@@ -24,6 +26,8 @@ final class Hooks {
     private static final Uri ENDPOINT=Uri.parse("content://top.kyarurat.signallab.control/session");
     private static final AtomicBoolean started=new AtomicBoolean();
     private static volatile Frame current;
+    interface StartupSource { SharedPreferences open(String group); }
+    static StartupSource startup;
     private static final String[] GROUPS={"gps","wifi","ble"};
     private static final String[] TITLES={"纬度","经度","精度 m","可见卫星","SSID","BSSID","dBm","扫描","名称","地址","dBm"};
 
@@ -149,7 +153,7 @@ final class Hooks {
     }
     private static Frame active(){
         Frame f=current;
-        return f!=null&&SystemClock.elapsedRealtime()<f.until?f:null;
+        return f!=null&&SystemClock.uptimeMillis()<f.until?f:null;
     }
     static RadioReadings radio(){
         Frame frame=active();
@@ -159,33 +163,125 @@ final class Hooks {
         Frame f=active();
         return f!=null&&f.fallback?f:null;
     }
+    // The framework supplies read-only, process-local preference mirrors. Only the
+    // modern entry installs this source. No calls to the signal controller on attach.
+    private static final class Sync implements Runnable {
+        // The legacy build has no libxposed classes. Only absorb known framework errors.
+        private static void checkFailure(Throwable failure){
+            if(failure instanceof Error && !(failure instanceof LinkageError) &&
+                    !XposedBridge.frameworkError((Error)failure))throw (Error)failure;
+        }
+        final Context ctx;
+        final String pkg;
+        final Handler worker;
+        final StartupConfig.Gate gate=new StartupConfig.Gate();
+        String group,encoded;
+        SharedPreferences store,control;
+        StartupConfig cached;
+        int boot=-1,allowed=-1;
+        long nextOpen,initialWatch;
+
+        Sync(Context ctx,String pkg,Handler worker){
+            this.ctx=ctx;
+            this.pkg=pkg;
+            this.worker=worker;
+        }
+        private boolean open(){
+            if(startup==null)return false;
+            if(store!=null && control!=null)return true;
+            long now=SystemClock.elapsedRealtime();
+            if(now<nextOpen)return false;
+            nextOpen=now+10000;
+            try{
+                int uid=android.os.Process.myUid();
+                if(!ScopeSessions.eligible(pkg,uid) || ctx.getApplicationInfo().uid!=uid)return false;
+                group=StartupConfig.group(pkg,uid,ctx.getPackageManager().getPackageInfo(pkg,0).firstInstallTime);
+                SharedPreferences frames=startup.open(group);
+                if(frames==null)return false;
+                SharedPreferences pulses=startup.open(StartupConfig.CONTROL);
+                if(pulses==null)return false;
+                // A timestamp saved before the app launched can outlive a stopped panel.
+                // Wait for the panel's next heartbeat instead of waking it up ourselves.
+                initialWatch=pulses.getLong(StartupConfig.WATCH,0);
+                boot=android.provider.Settings.Global.getInt(ctx.getContentResolver(),
+                        android.provider.Settings.Global.BOOT_COUNT,-1);
+                store=frames;
+                control=pulses;
+                return true;
+            }catch(Throwable unavailable){checkFailure(unavailable);return false;}
+        }
+        private Frame frame(long revision,String cfg,int mask)throws JSONException{
+            Frame f=current;
+            if(f==null || f.revision!=revision || f.permissions!=mask)f=new Frame(revision,cfg,mask);
+            // Handler delays use uptime. Deep sleep must not spend the refresh window.
+            f.until=SystemClock.uptimeMillis()+3500;
+            return f;
+        }
+        private Frame fromFramework(){
+            if(!open())return null;
+            try{
+                String value=store.getString(StartupConfig.FRAME,null);
+                if(value==null || value.isEmpty()){cached=null;encoded=null;return null;}
+                int mask=(ctx.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)
+                        ==PackageManager.PERMISSION_GRANTED?1:0) |
+                        (ctx.checkSelfPermission(android.Manifest.permission.ACCESS_NETWORK_STATE)
+                        ==PackageManager.PERMISSION_GRANTED?2:0);
+                if(!value.equals(encoded) || mask!=allowed){
+                    cached=StartupConfig.decode(value,group,mask,boot);
+                    encoded=value;
+                    allowed=mask;
+                }
+                if(gate.accept(cached))return frame(cached.revision,cached.wire,cached.permissions);
+            }catch(Throwable unavailable){checkFailure(unavailable); /* use normal live sync */ }
+            return null;
+        }
+        private boolean watching(){
+            try{
+                long since=control.getLong(StartupConfig.WATCH,0);
+                return StartupConfig.watching(initialWatch,since,SystemClock.elapsedRealtime());
+            }
+            catch(RuntimeException | Error unavailable){checkFailure(unavailable);return true;}
+        }
+        private Frame refresh(){
+            Frame local=fromFramework();
+            if(local!=null && !cached.temporary && !watching())return local;
+            Frame prev=current;
+            Bundle b;
+            try{
+                b=ctx.getContentResolver().call(ENDPOINT,"sync",pkg,prev==null?null:prev.drain());
+            }catch(RuntimeException unavailable){return local;}
+            if(b!=null && b.getBoolean("denied",false)){gate.reject();return null;}
+            if(b==null || b.getBoolean("waiting",false))return local;
+            try{
+                String cfg=b.getString("cfg");
+                if(cfg!=null){
+                    long rev=b.getLong("rev");
+                    Frame live=frame(rev,cfg,b.getInt("permissions",0));
+                    gate.live(rev);
+                    return live;
+                }
+            }catch(Exception invalid){ /* fail closed */ }
+            gate.reject();
+            return null;
+        }
+        @Override public void run(){
+            try{current=refresh();}catch(RuntimeException | Error failure){checkFailure(failure);current=null;}
+            if(Build.VERSION.SDK_INT>=31){
+                try{LocationFallback.tick();}catch(RuntimeException | Error failure){checkFailure(failure);}
+            }
+            worker.postDelayed(this,current==null?1000:750);
+        }
+    }
     private static void start(Context ctx,String pkg){
         if(!started.compareAndSet(false,true))return;
         HandlerThread h=new HandlerThread("SignalLabSync",android.os.Process.THREAD_PRIORITY_BACKGROUND);
         h.start();
         Handler handler=new Handler(h.getLooper());
         if(Build.VERSION.SDK_INT>=31)LocationFallback.start(ctx,handler);
-        handler.post(new Runnable(){
-            public void run(){
-                try {
-                    Frame prev=current;
-                    Bundle b=ctx.getContentResolver().call(ENDPOINT,"sync",pkg,prev==null?null:prev.drain());
-                    if(b==null || b.getString("cfg")==null) current=null;
-                    else{
-                        long rev=b.getLong("rev");
-                        int mask=b.getInt("permissions",0);
-                        Frame next=(prev!=null&&prev.revision==rev && prev.permissions==mask)
-                            ?prev:new Frame(rev,b.getString("cfg"),mask);
-                        next.until=SystemClock.elapsedRealtime()+3500;
-                        current=next;
-                    }
-                } catch(Exception ignored){current=null;}
-                if(Build.VERSION.SDK_INT>=31) {
-                    try{LocationFallback.tick();}catch(RuntimeException ignored){}
-                }
-                handler.postDelayed(this,current==null?2500:750);
-            }
-        });
+        Sync sync=new Sync(ctx,pkg,handler);
+        // Finish this read before the app's providers and Application.onCreate.
+        current=sync.fromFramework();
+        handler.post(sync);
     }
     // Only return different addresses for BLE scan objects, not all paired devices.
     private static final ArrayDeque<WeakReference<Object>> scanned=new ArrayDeque<>();
@@ -239,8 +335,12 @@ final class Hooks {
                 Frame f=active();
                 if(f==null||p.hasThrowable()||!(p.getResult() instanceof List))return;
                 List<?> list=(List<?>)p.getResult();
-                if(list.isEmpty()){f.note(7,"0 个热点","0 个热点");return;}
-                android.net.wifi.ScanResult first=(android.net.wifi.ScanResult)list.get(0);
+                android.net.wifi.ScanResult first=null;
+                for(Object item:list)if(item instanceof android.net.wifi.ScanResult){
+                    first=(android.net.wifi.ScanResult)item;
+                    break;
+                }
+                if(first==null){f.note(7,"0 个热点","0 个热点");return;}
                 String text=list.size()+" 个 · "+first.SSID+" · "+first.BSSID+" · "+first.level+" dBm";
                 String out=text;
                 if(f.wifiList){
@@ -268,10 +368,7 @@ final class Hooks {
         if(app!=null && target.equals(app.getPackageName()) && eligible(target))start(app,target);
     }
     private static boolean eligible(String target){
-        if(target==null || android.os.Process.myUid()%100000<10000 ||
-            "android".equals(target)||"top.kyarurat.signallab".equals(target)||
-            "com.android.systemui".equals(target))return false;
-        return true;
+        return ScopeSessions.eligible(target,android.os.Process.myUid());
     }
     static void install(String target){
         if(!eligible(target))return;

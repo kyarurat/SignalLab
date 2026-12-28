@@ -26,18 +26,40 @@
   let state, editingBase, busy = false, connected = false, pulling = false;
   let timer, toastTimer, generation = 0, apps = [];
   const shared = () => state?.scopeMode === true;
-  const scopePackages = data => Array.isArray(data?.scopePackages) ? data.scopePackages : [];
+  // An unconfirmed list (even a nonempty one from a previous poll) cannot authorize an app.
+  const waitingForScope = (data = state) => data?.scopeMode === true &&
+    (data.scopePhase === 'connecting' || data.scopePhase === 'offline');
+  const scopePackages = data => !waitingForScope(data) && Array.isArray(data?.scopePackages) ? data.scopePackages : [];
   const profiles = (data = state) => data?.scopeMode === true && typeof data.profile?.editPkg === 'string';
   const editing = (data = state) => profiles(data) ? data.profile.editPkg : '';
   const bindings = () => profiles() ? state.profile.bindings || [] : [];
   const unavailable = () => !!editing() && !scopePackages(state).includes(editing());
   const channelLocked = ch => unavailable() || (!!editing() && ch.id !== 'gps');
-  const paused = () => shared() && !!state.scopeError && !scopePackages(state).length;
+  const paused = () => shared() && !state.scopePhase && !!state.scopeError && !scopePackages(state).length;
   const canObserve = () => !!state.pkg && (!shared() || scopePackages(state).includes(state.pkg));
-  const scopeSummary = () => (profiles() ? '作用域' : '作用域共享') + (paused() ? ' · 暂停分发' : '') +
-    ' · ' + (state.scopeCount ?? scopePackages(state).length) +
-    ' 个应用 · ' + (state.scopeOnline || 0) + ' 个在线' +
-    (Number.isInteger(state.scopeSynced) ? ' · ' + state.scopeSynced + ' 个已同步' : '');
+  function scopeSummary() {
+    if (waitingForScope()) return state.scopePhase === 'connecting' ? '正在连接 LSPosed…' : '作用域 · 等待重连';
+    const online = state.scopeOnline || 0;
+    const counts = (state.scopeCount ?? scopePackages(state).length) + ' 个应用 · ' + online + ' 个在线';
+    // The online acknowledgement count is separate from the startup copy in LSPosed.
+    const acknowledgements = Number.isInteger(state.scopeSynced) && (online || !state.scopePhase) ?
+      ' · ' + state.scopeSynced + ' 个已同步' : '';
+    return (profiles() ? '作用域' : '作用域共享') + (paused() ? ' · 暂停分发' : '') + ' · ' + counts + acknowledgements;
+  }
+  function scopeMessage(sharedHint) {
+    if (!shared()) return state.online ? '已连接目标进程。信号通道显示应用最近读取的原始值和返回值。' : scopeHint;
+    if (waitingForScope()) return state.scopePhase === 'connecting' ?
+      '正在读取作用域，连接后会自动更新。' : '应用可能仍在使用上次同步的配置。新设置将在重连后同步。';
+    if (paused()) return '仍可编辑共享配置。服务恢复后请刷新作用域，再查看应用读数。';
+    if (!scopePackages(state).length) return '暂无可查看的应用。请在 LSPosed 中勾选应用，再点「刷新作用域」。当前配置会保留。';
+    switch (state.scopeCache) {
+      case 'ready': return '启动配置已同步。下次可直接打开测试应用，无需先开信号台。';
+      case 'pending': return '正在同步启动配置，请稍候再关闭信号台。';
+      case 'unsupported': return '当前框架不支持启动配置，测试时请保持信号台运行。';
+      case 'failed': return '启动配置未同步。请点「刷新作用域」重试。';
+      default: return sharedHint;
+    }
+  }
   const make = (tag, className, text = '') => {
     const el = document.createElement(tag);
     el.className = className;
@@ -454,7 +476,8 @@
       edited.every(ch => !ch.on) && !edited.some(ch => base.config[ch.id].on) ? '仅保存，不开启' : '待应用 ' + edited.length + ' 项');
     $('cancel').disabled = busy;
     $('apply').disabled = disabled || !!conflict || unavailable();
-    $('choose').disabled = $('manager').disabled = !connected || busy || capturePending;
+    $('manager').disabled = !connected || busy || capturePending;
+    $('choose').disabled = $('manager').disabled || waitingForScope();
     $('launch').disabled = disabled || !canObserve();
     $('refresh-scope').disabled = !connected || busy || capturePending || !!editingBase;
     $('reset').disabled = disabled || (editing() ? !!editingBase || state.profile.mode === 'follow' :
@@ -477,7 +500,7 @@
     const options = $('profile-select');
     const packages = new Set(scopePackages(state));
     const labels = new Map(rows.map(item => [item.pkg,profileMode(item)]));
-    const signature = JSON.stringify([scopePackages(state),state.scopeLabels,rows,current,state.pkg,state.label]);
+    const signature = JSON.stringify([waitingForScope(),scopePackages(state),state.scopeLabels,rows,current,state.pkg,state.label]);
     if (signature !== profileSignature) {
       const list = document.createDocumentFragment();
       const add = (pkg,label) => {
@@ -488,7 +511,7 @@
       add('','共享配置');
       for (const pkg of new Set([...packages,...labels.keys(),current])) {
         if (!pkg) continue;
-        const mode = packages.has(pkg) ? labels.get(pkg) || '跟随共享' : '作用域外 · 仅可恢复';
+        const mode = waitingForScope() ? '待确认' : packages.has(pkg) ? labels.get(pkg) || '跟随共享' : '作用域外 · 仅可恢复';
         const name = state.scopeLabels?.[pkg] || (pkg === state.pkg && state.label);
         const title = name && name !== pkg ? name + ' · ' + pkg : pkg;
         add(pkg,mode + ' · ' + title);
@@ -500,13 +523,14 @@
     const snapshot = state.profile.mode === 'snapshot';
     show($('profile-mode'),current ? profileMode(state.profile) : '共享 · ' + rows.length + ' 个应用有独立配置');
     show($('profile-hint'),!current ? '默认应用共享配置。独立定位只替换位置，已绑定独立快照的应用用自己的快照。' :
+      waitingForScope() ? '作用域确认后才能编辑此应用。你也可以切换到共享配置。' :
       unavailable() ? '当前不在可用作用域内，只能点「恢复跟随」移除独立配置。' :
       (snapshot ? '编辑定位或地图选点会保留独立快照中的其他项目。' :
         '编辑定位或地图选点只改这个应用，其他项目跟随共享。') + '在下方应用快照可单独绑定。');
     $('profile-current').hidden = !current && !visible;
     show($('profile-current'),visible && current !== state.pkg ? '编辑正在查看的应用' : '编辑共享配置');
-    show($('channel-source'),'正在编辑 · ' + (state.scopeLabels?.[current] || current || '共享配置') + '　读数来自 · ' +
-      (visible ? state.label || state.pkg : '暂无应用'));
+    show($('channel-source'),'正在编辑 · ' + (state.scopeLabels?.[current] || current || '共享配置') +
+      (waitingForScope() ? '' : '　读数来自 · ' + (visible ? state.label || state.pkg : '暂无应用')));
   }
   function renderScope() {
     const sharing = shared(), selected = canObserve();
@@ -521,14 +545,14 @@
     show($('apply'),profiles() ? (editing() ? '保存独立定位' : '保存共享配置') : sharing ? '应用到全部' : '应用更改');
     $('scope-bar').hidden = !supported;
     show($('scope-summary'),sharing ? scopeSummary() : '单应用模式');
-    $('scope-summary').classList.toggle('inactive',!sharing || paused());
-    $('scope-error').hidden = !supported || !state.scopeError;
-    show($('scope-error'),state.scopeError || '');
+    const waiting = waitingForScope(), offline = waiting && state.scopePhase === 'offline';
+    $('scope-summary').classList.toggle('inactive',!sharing || paused() || offline);
+    const warning = offline ? '暂时无法读取 LSPosed 作用域，请检查模块是否启用。' : waiting ? '' : state.scopeError;
+    $('scope-error').hidden = !supported || !warning;
+    show($('scope-error'),warning || '');
     const sharedHint = profiles() ? '切换查看只改变读数来源。要改某个应用，请在下方选择编辑对象。' :
       '切换查看只改变读数来源。修改通道、应用快照和恢复都会影响作用域内的全部应用。';
-    show($('scope-text'),paused() ? '仍可编辑共享配置。服务恢复后请刷新作用域，再查看应用读数。' : sharing ?
-      (scopePackages(state).length ? sharedHint : '暂无可查看的应用。请在 LSPosed 中勾选应用，再点「刷新作用域」。当前配置会保留。') :
-      state.online ? '已连接目标进程。信号通道显示应用最近读取的原始值和返回值。' : scopeHint);
+    show($('scope-text'),scopeMessage(sharedHint));
     show($('scope-instructions'),sharing ? '调整后点「刷新作用域」，彻底关闭并重开刚勾选的应用，再查看读数。' :
       '彻底关闭并重开目标应用，再回到这里查看读数。');
     show($('scope-behavior'),sharing ? sharedHint : '当前仅修改一个应用。切换时，上一个应用会恢复原值。');
@@ -537,8 +561,10 @@
       sharing ? '只列出作用域内的应用。选择后仅切换读数来源，所有应用继续使用当前配置。' :
       '切换后，原应用将恢复真实数据。新应用仍需加入 LSPosed 作用域。');
     show($('label'),selected ? state.label || state.pkg :
+      waiting ? (offline ? '暂时无法查看' : '正在加载…') :
       sharing && !scopePackages(state).length ? '暂无应用' : '请先选择应用');
     show($('pkg'),selected ? state.pkg : '');
+    $('online').hidden = waiting;
     show($('online'),!selected ? '暂无读数' : state.online ? '已连接' : '未连接');
     $('online').classList.toggle('active',selected && !!state.online);
     show($('last'),selected ? brief(state.ageMs) : '');
@@ -570,7 +596,7 @@
     if (update) resetFields();
     $('warning').hidden = true;
     $('sync').className = 'ok';
-    show($('sync'),'同步 ' + new Date().toTimeString().slice(0,8));
+    show($('sync'),(data.scopePhase ? '刷新 ' : '同步 ') + new Date().toTimeString().slice(0,8));
     renderScope();
     if (editorChanged && envPanel.open) {
       if (detailPanel.open) detailPanel.close();
@@ -660,17 +686,19 @@
         resetReplay();
         const count = groupedReplay() ? replayKeys.filter(k => state.env.replay[k]).length : 0;
         notify('已应用快照 ' + slotName(payload.slot) + (count ? ' · 已配置 ' + count + ' 项' : '') +
-          (paused() ? ' · 暂停分发' : editing() ? ' · 仅此应用' : profiles() ? ' · 共享配置' :
+          (waitingForScope() ? ' · 等待连接后同步' : paused() ? ' · 暂停分发' : editing() ? ' · 仅此应用' : profiles() ? ' · 共享配置' :
             shared() ? ' · 作用域共享' : state.online ? '' : ' · 等待目标应用连接'));
       }
       if (payload.op === 'reset') notify(profiles() ? '已恢复共享配置，保留各应用的独立设置' :
         shared() ? '已恢复作用域内全部应用的通道' : '已恢复全部通道，下次读取将返回原值');
       if (payload.op === 'follow') notify('已移除独立配置，恢复跟随共享');
       if (payload.op === 'resetAll') notify('已恢复全部配置，快照存档已保留');
-      if (payload.op === 'apply') notify(editing() ? '已保存此应用的独立定位' : paused() ? '已保存共享配置，暂不分发' :
+      if (payload.op === 'apply') notify(waitingForScope() ? '已保存，等待连接后同步' :
+        editing() ? '已保存此应用的独立定位' : paused() ? '已保存共享配置，暂不分发' :
         shared() ? '已保存共享配置' : state.online ? '已保存，下次读取生效' : '已保存，等待目标应用连接');
       if (payload.op === 'select') notify(shared() ? '已切换读数来源，配置不变' : '已切换应用，请确认 LSPosed 作用域');
-      if (payload.op === 'refreshScope') notify(state.scopeError || (shared() ? scopeSummary() : '暂未共享，请检查 LSPosed 作用域'));
+      if (payload.op === 'refreshScope') notify(waitingForScope() ? scopeSummary() :
+        state.scopeError || (shared() ? scopeSummary() : '暂未共享，请检查 LSPosed 作用域'));
       return true;
     } catch (err) {
       if (envPanel.open) envMessage(err.message,true);
@@ -742,7 +770,10 @@
     command({op:'mark',pkg:state.pkg,revision:state.revision,mockMarker:state.mockMarker === false});
   };
   $('manager').textContent = '作用域设置';
-  $('manager').onclick = () => $('scope-help').showModal();
+  $('manager').onclick = () => {
+    const help = $('scope-help');
+    if (!help.open) help.showModal();
+  };
   $('close-help').onclick = () => $('scope-help').close();
   $('open-manager').onclick = () => { $('scope-help').close(); command({op:'manager'}); };
   if (!window.Signal) {
@@ -1014,7 +1045,7 @@
     bar.hidden = false;
   }
   function envRequest(op, fields = {}, prompt) {
-    if (busy || !connected || editingBase || !state?.env || state.env.capturing || state.capturePause?.active) return;
+    if (confirm.open || busy || !connected || editingBase || !state?.env || state.env.capturing || state.capturePause?.active) return;
     const payload = {op,pkg:state.pkg,revision:state.revision,...fields};
     if (op === 'capture' && state.env.draft) payload.replaceCaptureId = state.env.draft.captureId;
     if (op === 'capture' && state.env.replay) payload.publicIp = $('capture-public-ip').checked;
@@ -1156,7 +1187,9 @@
           (selection?.wifi && slot?.wifi ? '非空扫描列表会替换成记录的 ' + slot.wifi + ' 个热点。' : '保留实际扫描结果。') +
           '编辑此通道会退出固定列表。';
       } else if (state.config.bleList && ch.id === 'ble') {
-        description = '将收到的广播映射到记录的 ' + slot?.ble + ' 个设备。下方显示首个设备，编辑后退出固定列表。';
+        description = Number.isInteger(slot?.ble) && slot.ble > 0 ?
+          '将收到的广播映射到记录的 ' + slot.ble + ' 个设备。下方显示首个设备，编辑后退出固定列表。' :
+          '未找到蓝牙设备记录，请检查当前快照。';
       } else if (ch.id === 'gps' && (state.config.wifiList || state.config.bleList)) {
         description += ' 调整定位参数会保留无线列表。';
       }
@@ -1168,6 +1201,7 @@
     }
     const message = !connected ? '连接中断，恢复后可继续。' :
       editingBase ? '有未应用的通道更改。请先关闭此窗口，应用或撤销更改。' :
+      editing() && waitingForScope() ? '正在等待作用域确认。你也可以先切换到共享配置。' :
       unavailable() ? '此应用当前不在可用作用域内，请关闭窗口后恢复跟随或切换编辑对象。' :
       !shared() && !state.pkg ? '请先选择目标应用。' : '';
     $('env-block').hidden = !message;
@@ -1249,6 +1283,7 @@
     show($('store'),existing ? '覆盖保存' : '保存');
   }
   $('env-open').onclick = () => {
+    if (envPanel.open) return;
     resetReplay();
     $('env-message').hidden = true;
     envPanel.showModal();
@@ -1304,7 +1339,7 @@
   };
 
   function selectApp(app) {
-    if (!picker.open || busy || !connected || state.capturePause?.active || state.env?.capturing) return;
+    if (!picker.open || confirm.open || busy || !connected || state.capturePause?.active || state.env?.capturing) return;
     if (app.pkg === state.pkg) return picker.close();
     if (shared()) {
       if (!scopePackages(state).includes(app.pkg)) return;
@@ -1331,7 +1366,7 @@
     const labels = new Map(apps.map(app => [app.pkg,app]));
     const choices = shared() ? scopePackages(state).map(pkg => labels.get(pkg) || {pkg}) : apps;
     for (const app of choices) {
-      if (!(app.pkg + ' ' + app.label).toLowerCase().includes(query)) continue;
+      if (!(app.pkg + ' ' + (app.label || '')).toLowerCase().includes(query)) continue;
       const row = make('button','');
       const title = app.label || app.pkg;
       const identity = make('span','identity',title);
@@ -1353,6 +1388,7 @@
   }
   let pickerRequest = 0;
   $('choose').onclick = async () => {
+    if (picker.open) return;
     const current = ++pickerRequest;
     $('search').value = '';
     $('search').disabled = true;

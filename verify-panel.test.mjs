@@ -41,7 +41,7 @@ async function panel({pkg='example.target',legacy=false,web=false,scope}={}) {
     addEventListener(){}
     replaceChildren(...items){this.children=[]; this.append(...items);}
     append(...items){for(const el of items)this.children.push(...(el.fragment ? el.children : [el]));}
-    showModal(){this.open=true;}
+    showModal(){assert(!this.open,'dialog opened twice: '+this.id);this.open=true;}
     close(){this.open=false;}
   }
   for(const [tag,id] of html.matchAll(/<[^>]*\bid="([^"]+)"[^>]*>/g)) {
@@ -110,6 +110,42 @@ async function panel({pkg='example.target',legacy=false,web=false,scope}={}) {
   return {state,get,poll,open,toggle,apply,sent,pollDelay:()=>pollDelay};
 }
 
+test('repeated clicks preserve open dialogs and the pending confirmation',async()=>{
+  const {get,open,toggle,apply}=await panel();
+  toggle('operator');
+  open();
+  assert.equal(get('replay-operator').checked,true);
+  get('slot-delete-1').onclick();
+  assert(get('confirm').open);
+  const remove=get('yes').onclick;
+  get('slot-delete-2').onclick();
+  assert.equal(get('yes').onclick,remove);
+  assert.match(get('reason').textContent,/槽位 1/);
+  get('confirm').close();
+  await apply();
+  get('manager').onclick();
+  get('manager').onclick();
+  assert(get('scope-help').open);
+  get('close-help').onclick();
+  await Promise.all([get('choose').onclick(),get('choose').onclick()]);
+  const other=get('apps').children[1];
+  other.onclick();
+  assert(get('confirm').open);
+  const select=get('yes').onclick;
+  other.onclick();
+  assert.equal(get('yes').onclick,select);
+});
+test('the Bluetooth list description handles missing and empty snapshots',async()=>{
+  const {get,state,poll}=await panel();
+  const description=get('channels').children.find(card=>card.dataset.id==='ble').querySelector('.description');
+  state.config.bleList=true;
+  for(const slot of [9,2,1]){
+    state.env.active=slot;
+    state.revision++;
+    await poll();
+    assert.match(description.textContent,slot===1 ? /记录的 4 个设备/ : /未找到蓝牙设备记录/);
+  }
+});
 test('every target starts with basic fields only, and read-only fields have no inputs',async()=>{
   for(const pkg of ['example.target',probe]){
     const {get,apply}=await panel({pkg,web:pkg!==probe});
@@ -156,6 +192,17 @@ test('older controllers never receive a full replay request or implicit network 
 });
 
 const sharing = ()=>({scopeMode:true,scopeCount:2,scopeOnline:1,scopePackages:['example.target',probe],scopeError:''});
+test('scoped apps without labels are searchable by package only',async()=>{
+  const {get}=await panel({scope:sharing()});
+  get('env-close').onclick();
+  await get('choose').onclick();
+  get('search').value='undefined';
+  get('search').oninput();
+  assert.equal(get('apps').children[0].textContent,'没有找到匹配的应用');
+  get('search').value='SIGNALPROBE';
+  get('search').oninput();
+  assert.equal(get('apps').children[0].children[1].textContent,probe);
+});
 test('shared picker uses the approved list, preserves drafts and does not reset the selected slot',async()=>{
   const {get,state,sent,apply}=await panel({scope:sharing()});
   assert.match(get('scope-summary').textContent,/2 个应用 · 1 个在线/);
@@ -231,6 +278,91 @@ const profiles = ()=>({...sharing(),profile:{editPkg:'',mode:'shared',sharedSlot
   bindings:[{pkg:probe,mode:'location',slot:0},{pkg:'old.app',mode:'snapshot',slot:1}]},
   config:{gps:{on:false,lat:30,lon:0,accuracy:5,fallback:false},wifi:{on:false},ble:{on:false}},
   captureProtocol:2});
+
+test('cold startup waits for a confirmed scope and distinguishes cached settings from live sessions',async()=>{
+  const scope={...profiles(),scopePhase:'connecting',scopeCache:'pending',scopeError:'服务未连接，暂停分发',
+    scopePackages:[],scopeCount:0,scopeOnline:0,scopeSynced:0};
+  const {get,state,poll}=await panel({scope});
+  assert.equal(get('scope-error').hidden,true);
+  assert.match(get('scope-summary').textContent,/正在连接/);
+  assert.doesNotMatch(get('scope-summary').textContent,/暂停|0 个应用/);
+  assert.equal(get('online').hidden,true);
+  assert.doesNotMatch(get('label').textContent,/暂无应用/);
+  assert.equal(get('launch').disabled,true);
+  assert.equal(get('choose').disabled,true);
+  assert.equal(get('manager').disabled,false);
+  assert.equal(get('refresh-scope').disabled,false);
+  assert.equal(get('gps-lat').disabled,false);
+  await get('refresh-scope').onclick();
+  assert.match(get('toast').textContent,/正在连接/);
+  Object.assign(state,{scopePhase:'ready',scopeError:''});
+  await poll();
+  assert.match(get('scope-summary').textContent,/0 个应用/);
+  assert.equal(get('label').textContent,'暂无应用');
+  assert.match(get('scope-text').textContent,/勾选应用/);
+  Object.assign(state,{scopePackages:[state.pkg],scopeCount:1});
+  await poll();
+  assert.match(get('scope-text').textContent,/正在同步启动配置/);
+  state.scopeCache='ready';
+  await poll();
+  assert.match(get('scope-text').textContent,/启动配置已同步/);
+  assert.doesNotMatch(get('scope-summary').textContent,/0 个已同步/);
+  assert.equal(get('launch').disabled,false);
+  assert.equal(get('choose').disabled,false);
+  assert.equal(get('online').hidden,false);
+  for (const [cache,hint] of [['failed',/刷新作用域/],['unsupported',/保持信号台运行/]]) {
+    state.scopeCache=cache;
+    await poll();
+    assert.match(get('scope-text').textContent,hint);
+    assert.equal(get('gps-lat').disabled,false);
+  }
+});
+
+test('reconnecting never treats stale membership as authorization or a removal',async()=>{
+  const scope={...profiles(),scopePhase:'ready',scopeCache:'ready',online:true};
+  Object.assign(scope.profile,{editPkg:probe,mode:'location'});
+  const {get,state,poll}=await panel({scope,web:true});
+  assert.equal(get('gps-lat').disabled,false);
+  await get('choose').onclick();
+  Object.assign(state,{scopePhase:'offline',scopeError:'服务未连接，暂停分发'});
+  await poll();
+  assert.equal(get('picker').open,false);
+  assert.equal(get('scope-error').hidden,false);
+  assert.doesNotMatch(get('scope-error').textContent,/暂停分发/);
+  assert.match(get('scope-text').textContent,/上次同步/);
+  assert.match(get('profile-hint').textContent,/确认/);
+  assert.match(get('env-block').textContent,/等待作用域/);
+  assert.equal(get('profile-select').children.some(row=>row.textContent.includes('作用域外')),false);
+  assert.equal(get('profile-select').value,probe);
+  assert.equal(get('gps-lat').disabled,true);
+  assert.equal(get('slot-use-1').disabled,true);
+  assert.equal(get('pkg').textContent,'');
+  assert.equal(get('launch').disabled,true);
+  Object.assign(state,{scopePhase:'ready',scopeError:'',scopePackages:[],scopeCount:0,scopeOnline:0});
+  await poll();
+  assert.match(get('profile-hint').textContent,/不在可用作用域/);
+  assert.equal(get('profile-select').children.some(row=>row.textContent.includes('作用域外')),true);
+  assert.equal(get('gps-lat').disabled,true);
+  Object.assign(state,sharing());
+  await poll();
+  assert.equal(get('scope-error').hidden,true);
+  assert.equal(get('gps-lat').disabled,false);
+  assert.equal(get('pkg').textContent,state.pkg);
+});
+
+test('offline edits save locally and wait for a connection to sync',async()=>{
+  const scope={...profiles(),scopePhase:'offline',scopeCache:'pending',scopePackages:[],scopeCount:0,scopeError:'暂停分发'};
+  const {get,sent}=await panel({scope});
+  get('env-close').onclick();
+  get('gps-lat').value='33';
+  get('gps-lat').oninput();
+  assert.equal(get('apply').disabled,false);
+  get('apply').onclick();
+  await tick();
+  assert.equal(sent.at(-1).op,'apply');
+  assert.equal(sent.at(-1).config.gps.lat,33);
+  assert.match(get('toast').textContent,/等待连接后同步/);
+});
 
 test('observation and profile editing are separate, and only GPS is editable per app',async()=>{
   const {get,sent,open,state,apply}=await panel({scope:profiles(),web:true});
